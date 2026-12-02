@@ -12,11 +12,6 @@ from app.ml.datasets.dataset_validator import (
     validate_dataframe
 )
 
-from app.ml.datasets.configurable_validator import (
-    load_validation_config,
-    validate_configured_dataframe
-)
-
 from app.ml.datasets.dataset_profiler import (
     profile_dataframe,
     save_profile
@@ -26,6 +21,11 @@ from app.ml.datasets.schema_detector import detect_schema
 
 from app.ml.datasets.dataset_registry import DatasetRegistry
 
+from app.ml.datasets.configurable_validator import (
+    load_validation_config,
+    validate_configured_dataframe
+)
+
 
 class DatasetManager:
     """
@@ -33,19 +33,21 @@ class DatasetManager:
 
     Supports:
     - CSV and Excel datasets
-    - Standard dataset validation
-    - Optional JSON-configured sensor validation
+    - Standard and configurable validation
+    - Training and prediction validation modes
     - Dynamic sensor detection
     - Dataset profiling
     - SHA-256 duplicate detection
     - Custom sensor parameters
     - Custom fault types
-    - Dataset registration and retrieval
-    - Configuration version preservation
+    - Dataset registration
+    - Stored validation configurations
+    - Dataset retrieval and deletion
     - Safer rollback during failed registration
     """
 
     SUPPORTED_EXTENSIONS = {".csv", ".xlsx", ".xls"}
+    VALIDATION_MODES = {"training", "prediction"}
 
     def __init__(self, artifact_root=None, registry=None):
 
@@ -59,7 +61,6 @@ class DatasetManager:
 
         self.datasets_root = self.artifact_root / "datasets"
         self.reports_root = self.artifact_root / "reports"
-
         self.configurations_root = (
             self.datasets_root / "configurations"
         )
@@ -68,15 +69,13 @@ class DatasetManager:
         self.reports_root.mkdir(parents=True, exist_ok=True)
         self.configurations_root.mkdir(parents=True, exist_ok=True)
 
-        registry_path = self.datasets_root / "dataset_registry.json"
+        registry_path = (
+            self.datasets_root / "dataset_registry.json"
+        )
 
         self.registry = registry or DatasetRegistry(
             registry_path=registry_path
         )
-
-    # ==================================================
-    # FILE UTILITIES
-    # ==================================================
 
     @staticmethod
     def calculate_file_hash(file_path):
@@ -94,7 +93,7 @@ class DatasetManager:
 
     @staticmethod
     def _safe_name(name):
-        """Convert a name into a safe folder name."""
+        """Convert a name into a safe folder or filename component."""
 
         safe = re.sub(
             r"[^a-zA-Z0-9_-]+",
@@ -124,110 +123,84 @@ class DatasetManager:
 
         return None
 
-    # ==================================================
-    # CONFIGURATION UTILITIES
-    # ==================================================
+    @staticmethod
+    def _get_configured_target(configuration):
+        """Read the configured target column, if one exists."""
+
+        target = configuration.get("target")
+
+        if not isinstance(target, dict):
+            return None
+
+        return target.get("column")
+
+    @staticmethod
+    def _combine_validation_results(
+        standard_validation,
+        configured_validation=None
+    ):
+        """
+        Combine standard and configured validation results.
+
+        Without a configuration, the original standard validation
+        result is returned unchanged.
+        """
+
+        if configured_validation is None:
+            return standard_validation
+
+        standard_errors = standard_validation.get("errors", [])
+        configured_errors = configured_validation.get("errors", [])
+
+        standard_warnings = standard_validation.get("warnings", [])
+        configured_warnings = configured_validation.get("warnings", [])
+
+        return {
+            **standard_validation,
+            "valid": (
+                standard_validation.get("valid", False)
+                and configured_validation.get("valid", False)
+            ),
+            "errors": standard_errors + configured_errors,
+            "warnings": standard_warnings + configured_warnings,
+            "standard_validation": standard_validation,
+            "configured_validation": configured_validation
+        }
 
     def _load_dataset_configuration(self, config_path):
-        """
-        Load and validate an optional JSON configuration.
+        """Load and hash a validation configuration."""
 
-        Returns:
-            tuple:
-                configuration dictionary or None,
-                resolved source path or None,
-                configuration SHA-256 or None
-        """
+        source_path = Path(config_path).expanduser().resolve()
 
-        if config_path is None:
-            return None, None, None
-
-        source_config_path = (
-            Path(config_path).expanduser().resolve()
-        )
-
-        if not source_config_path.exists():
+        if not source_path.exists():
             raise FileNotFoundError(
-                "Validation configuration not found: "
-                f"{source_config_path}"
+                f"Validation configuration not found: {source_path}"
             )
 
-        if not source_config_path.is_file():
+        if not source_path.is_file():
             raise ValueError(
                 "Validation configuration path must be a file."
             )
 
-        if source_config_path.suffix.lower() != ".json":
+        if source_path.suffix.lower() != ".json":
             raise ValueError(
                 "Validation configuration must be a JSON file."
             )
 
-        configuration = load_validation_config(
-            source_config_path
-        )
+        configuration = load_validation_config(source_path)
 
         if not isinstance(configuration, dict):
             raise ValueError(
                 "Loaded validation configuration must be a dictionary."
             )
 
-        configuration_hash = self.calculate_file_hash(
-            source_config_path
-        )
-
-        return (
-            configuration,
-            source_config_path,
-            configuration_hash
-        )
-
-    @staticmethod
-    def _get_configured_target(configuration):
-        """Read the configured target column, if present."""
-
-        if not configuration:
-            return None
-
-        target_config = configuration.get("target", {})
-
-        if not isinstance(target_config, dict):
-            return None
-
-        return target_config.get("column")
-
-    @staticmethod
-    def _combine_validation_results(
-        standard_validation,
-        configured_validation
-    ):
-        """
-        Preserve the standard validation result while exposing
-        the configurable validation result separately.
-        """
-
-        if configured_validation is None:
-            return standard_validation
+        configuration_hash = self.calculate_file_hash(source_path)
 
         return {
-            "valid": (
-                standard_validation.get("valid", False)
-                and configured_validation.get("valid", False)
-            ),
-            "errors": (
-                list(standard_validation.get("errors", []))
-                + list(configured_validation.get("errors", []))
-            ),
-            "warnings": (
-                list(standard_validation.get("warnings", []))
-                + list(configured_validation.get("warnings", []))
-            ),
-            "standard_validation": standard_validation,
-            "configured_validation": configured_validation
+            "source_path": source_path,
+            "configuration": configuration,
+            "sha256": configuration_hash
         }
-
-    # ==================================================
-    # ROLLBACK
-    # ==================================================
 
     def _rollback_registration(
         self,
@@ -241,10 +214,7 @@ class DatasetManager:
 
         Registry removal happens before deleting stored files.
         This prevents a remaining registry record from pointing
-        to a file that has already been deleted.
-
-        Configuration files are removed only after registry
-        rollback succeeds.
+        to files that have already been deleted.
         """
 
         if dataset_id is not None:
@@ -262,32 +232,22 @@ class DatasetManager:
                         f"Dataset record still exists: {dataset_id}"
                     )
 
-        # Delete the profile only after registry rollback succeeds.
-        if profile_path is not None and profile_path.exists():
-            profile_path.unlink()
+        paths_to_remove = [
+            profile_path,
+            destination_path,
+            configuration_path
+        ]
 
-        # Delete the copied dataset only after registry rollback.
-        if destination_path is not None and destination_path.exists():
-            destination_path.unlink()
+        for path in paths_to_remove:
 
-        # Delete copied configuration after registry rollback.
+            if path is not None and path.exists():
+                path.unlink()
+
         if configuration_path is not None:
-            if configuration_path.exists():
-                configuration_path.unlink()
-
-            # Remove its unique dataset-specific directory if empty.
-            configuration_directory = configuration_path.parent
-
-            if configuration_directory.exists():
-                try:
-                    configuration_directory.rmdir()
-                except OSError:
-                    # Do not remove a directory containing other files.
-                    pass
-
-    # ==================================================
-    # DATASET REGISTRATION
-    # ==================================================
+            try:
+                configuration_path.parent.rmdir()
+            except OSError:
+                pass
 
     def add_dataset(
         self,
@@ -311,31 +271,15 @@ class DatasetManager:
         """
         Import, validate, profile and register a dataset.
 
-        Optional configuration:
-            config_path:
-                Path to a JSON sensor validation configuration.
-
-            validation_mode:
-                "training" or "prediction".
+        Optional configuration support:
+            config_path="path/to/config.json"
+            validation_mode="training" or "prediction"
 
         Without config_path, the original standard validation
-        behavior is retained.
+        workflow is retained.
 
-        Any additional keyword arguments are automatically
-        stored as custom dataset parameters.
-
-        Example:
-            vibration_sensor=True
-            pressure_sensor=True
-            fault_types=[...]
-
-        Configured example:
-            manager.add_dataset(
-                file_path="sensor_data.csv",
-                name="Industrial Sensor Dataset",
-                target_column="machine_failure",
-                config_path="alternative_sensor_config.json"
-            )
+        Additional keyword arguments are stored as custom
+        dataset parameters.
         """
 
         source_path = Path(file_path).expanduser().resolve()
@@ -373,9 +317,10 @@ class DatasetManager:
         if min_rows < 0:
             raise ValueError("min_rows cannot be negative.")
 
-        if validation_mode not in {"training", "prediction"}:
+        if validation_mode not in self.VALIDATION_MODES:
             raise ValueError(
-                "validation_mode must be 'training' or 'prediction'."
+                "validation_mode must be one of: "
+                f"{sorted(self.VALIDATION_MODES)}"
             )
 
         # Merge dictionary-based and keyword-based parameters.
@@ -388,49 +333,59 @@ class DatasetManager:
         dataset_name = name or source_path.stem
 
         # --------------------------------------------------
-        # 1. Load optional configuration
-        # --------------------------------------------------
-
-        (
-            configuration,
-            source_config_path,
-            configuration_hash
-        ) = self._load_dataset_configuration(config_path)
-
-        configured_target = self._get_configured_target(
-            configuration
-        )
-
-        effective_target_column = target_column
-
-        if configuration is not None:
-
-            if (
-                validation_mode == "training"
-                and effective_target_column is None
-            ):
-                effective_target_column = configured_target
-
-            elif (
-                effective_target_column is not None
-                and configured_target is not None
-                and effective_target_column != configured_target
-            ):
-                raise ValueError(
-                    "The supplied target_column does not match "
-                    "the target column in the validation configuration. "
-                    f"Supplied: {effective_target_column!r}; "
-                    f"configured: {configured_target!r}."
-                )
-
-        # --------------------------------------------------
-        # 2. Load dataset
+        # 1. Load dataset
         # --------------------------------------------------
 
         dataframe = load_dataset(source_path)
 
         # --------------------------------------------------
-        # 3. Standard validation
+        # 2. Load optional validation configuration
+        # --------------------------------------------------
+
+        configuration_details = None
+        configuration = None
+        configured_target_column = None
+
+        if config_path is not None:
+
+            configuration_details = (
+                self._load_dataset_configuration(config_path)
+            )
+
+            configuration = configuration_details["configuration"]
+
+            configured_target_column = (
+                self._get_configured_target(configuration)
+            )
+
+        # --------------------------------------------------
+        # 3. Resolve target column
+        # --------------------------------------------------
+
+        effective_target_column = target_column
+
+        if configuration is not None:
+
+            if validation_mode == "training":
+
+                if effective_target_column is None:
+                    effective_target_column = (
+                        configured_target_column
+                    )
+
+                elif (
+                    configured_target_column is not None
+                    and effective_target_column != configured_target_column
+                ):
+                    raise ValueError(
+                        "The supplied target_column does not match "
+                        "the target configured in the validation JSON. "
+                        f"Supplied: {effective_target_column}; "
+                        f"configured: {configured_target_column}"
+                    )
+
+        # --------------------------------------------------
+        # 4. Standard validation
         # --------------------------------------------------
 
         standard_validation = validate_dataframe(
@@ -440,14 +395,8 @@ class DatasetManager:
             min_rows=min_rows
         )
 
-        if not standard_validation["valid"]:
-            raise ValueError({
-                "message": "Dataset standard validation failed.",
-                "errors": standard_validation["errors"]
-            })
-
         # --------------------------------------------------
-        # 4. Optional configured validation
+        # 5. Configurable validation
         # --------------------------------------------------
 
         configured_validation = None
@@ -459,32 +408,32 @@ class DatasetManager:
                 configuration,
                 mode=validation_mode,
                 file_name=source_path.name,
-                config_name=source_config_path.name
+                config_name=configuration_details[
+                    "source_path"
+                ].name
             )
-
-            if not configured_validation.get("valid", False):
-                raise ValueError({
-                    "message": (
-                        "Dataset configurable sensor validation failed."
-                    ),
-                    "errors": configured_validation.get("errors", []),
-                    "warnings": configured_validation.get("warnings", []),
-                    "validation": configured_validation
-                })
 
         validation = self._combine_validation_results(
             standard_validation,
             configured_validation
         )
 
+        if not validation["valid"]:
+            raise ValueError({
+                "message": "Dataset validation failed.",
+                "errors": validation["errors"],
+                "standard_validation": standard_validation,
+                "configured_validation": configured_validation
+            })
+
         # --------------------------------------------------
-        # 5. Calculate dataset SHA-256
+        # 6. Calculate SHA-256
         # --------------------------------------------------
 
         file_hash = self.calculate_file_hash(source_path)
 
         # --------------------------------------------------
-        # 6. Detect duplicates
+        # 7. Detect duplicates
         # --------------------------------------------------
 
         existing = self._find_existing_hash(file_hash)
@@ -498,7 +447,7 @@ class DatasetManager:
             }
 
         # --------------------------------------------------
-        # 7. Detect features dynamically
+        # 8. Detect features dynamically
         # --------------------------------------------------
 
         schema = detect_schema(
@@ -508,7 +457,7 @@ class DatasetManager:
         )
 
         # --------------------------------------------------
-        # 8. Generate dataset profile
+        # 9. Generate dataset profile
         # --------------------------------------------------
 
         profile = profile_dataframe(
@@ -517,7 +466,7 @@ class DatasetManager:
         )
 
         # --------------------------------------------------
-        # 9. Prepare storage location
+        # 10. Prepare storage location
         # --------------------------------------------------
 
         dataset_directory = self._get_dataset_directory(
@@ -540,7 +489,34 @@ class DatasetManager:
         registered_dataset_id = None
 
         # --------------------------------------------------
-        # 10. Prepare metadata
+        # 11. Prepare validation configuration storage
+        # --------------------------------------------------
+
+        configuration_metadata = None
+
+        if configuration_details is not None:
+
+            configuration_directory = (
+                self.configurations_root
+                / f"{timestamp}_{safe_filename}"
+            )
+
+            configuration_destination = (
+                configuration_directory / "config.json"
+            )
+
+            configuration_metadata = {
+                "source_filename": (
+                    configuration_details["source_path"].name
+                ),
+                "stored_path": str(configuration_destination),
+                "sha256": configuration_details["sha256"],
+                "dataset_type": configuration.get("dataset_type"),
+                "validation_mode": validation_mode
+            }
+
+        # --------------------------------------------------
+        # 12. Prepare metadata
         # --------------------------------------------------
 
         dataset_metadata = {
@@ -554,41 +530,27 @@ class DatasetManager:
             "numeric_features": schema["numeric_features"],
             "categorical_features": schema["categorical_features"],
             "datetime_columns": schema["datetime_columns"],
-            "possible_target_columns": schema["possible_target_columns"],
+            "possible_target_columns": schema[
+                "possible_target_columns"
+            ],
             "excluded_columns": schema["excluded_columns"],
             "validation": validation,
             "standard_validation": standard_validation,
             "configured_validation": configured_validation,
+            "validation_configuration": configuration_metadata,
+            "validation_mode": (
+                validation_mode
+                if configuration is not None
+                else None
+            ),
             "schema": schema,
             "imported_at": datetime.now(
                 timezone.utc
             ).isoformat()
         }
 
-        if configuration is not None:
-
-            configuration_directory = (
-                self.configurations_root
-                / f"{timestamp}_{safe_filename}"
-            )
-
-            configuration_destination = (
-                configuration_directory / "config.json"
-            )
-
-            dataset_metadata["validation_configuration"] = {
-                "source_filename": source_config_path.name,
-                "stored_path": str(configuration_destination),
-                "sha256": configuration_hash,
-                "dataset_type": configuration.get("dataset_type"),
-                "validation_mode": validation_mode
-            }
-
-        else:
-            dataset_metadata["validation_configuration"] = None
-
         # --------------------------------------------------
-        # 11. Copy, register and save profile
+        # 13. Copy, register and save profile
         # --------------------------------------------------
 
         try:
@@ -596,8 +558,8 @@ class DatasetManager:
             # Copy source dataset.
             shutil.copy2(source_path, destination_path)
 
-            # Preserve a copy of the configuration.
-            if configuration is not None:
+            # Copy and verify configuration if supplied.
+            if configuration_details is not None:
 
                 configuration_destination.parent.mkdir(
                     parents=True,
@@ -605,20 +567,22 @@ class DatasetManager:
                 )
 
                 shutil.copy2(
-                    source_config_path,
+                    configuration_details["source_path"],
                     configuration_destination
                 )
 
-                # Verify copied configuration hash.
                 copied_configuration_hash = (
                     self.calculate_file_hash(
                         configuration_destination
                     )
                 )
 
-                if copied_configuration_hash != configuration_hash:
+                if (
+                    copied_configuration_hash
+                    != configuration_details["sha256"]
+                ):
                     raise RuntimeError(
-                        "Copied validation configuration hash "
+                        "Stored validation configuration hash "
                         "does not match the source configuration."
                     )
 
@@ -679,7 +643,7 @@ class DatasetManager:
 
                 # Preserve stored files if rollback fails.
                 # This is safer than leaving a registry entry
-                # pointing to a deleted dataset file.
+                # pointing to deleted files.
                 message = (
                     "Dataset import failed and rollback also failed. "
                     "Stored files were preserved to protect registry "
@@ -694,7 +658,7 @@ class DatasetManager:
             raise
 
         # --------------------------------------------------
-        # 12. Return successful import result
+        # 14. Return successful import result
         # --------------------------------------------------
 
         return {
@@ -704,20 +668,17 @@ class DatasetManager:
             "validation": validation,
             "standard_validation": standard_validation,
             "configured_validation": configured_validation,
-            "schema": schema,
-            "profile": profile,
-            "stored_file": str(destination_path),
-            "profile_report": str(profile_path),
+            "validation_configuration": configuration_metadata,
             "configuration_file": (
                 str(configuration_destination)
                 if configuration_destination is not None
                 else None
-            )
+            ),
+            "schema": schema,
+            "profile": profile,
+            "stored_file": str(destination_path),
+            "profile_report": str(profile_path)
         }
-
-    # ==================================================
-    # DATASET RETRIEVAL
-    # ==================================================
 
     def get_dataset(self, dataset_id):
         return self.registry.get_dataset(dataset_id)
@@ -773,9 +734,10 @@ class DatasetManager:
 
     def get_validation_configuration(self, dataset_id):
         """
-        Retrieve the stored validation configuration metadata.
+        Return stored validation configuration metadata.
 
-        This method does not load or execute the configuration.
+        Returns None when the dataset was imported without
+        a validation configuration.
         """
 
         record = self.get_dataset(dataset_id)
@@ -786,19 +748,16 @@ class DatasetManager:
             )
 
         return (
-            record.get("metadata", {})
-            .get("validation_configuration")
+            record.get("metadata", {}).get(
+                "validation_configuration"
+            )
         )
-
-    # ==================================================
-    # DATASET REMOVAL
-    # ==================================================
 
     def remove_dataset(self, dataset_id, delete_file=False):
         """
         Remove a dataset registry record.
 
-        Dataset, profile and associated configuration files are
+        Dataset, profile and stored configuration files are
         deleted only when delete_file=True.
         """
 
@@ -807,6 +766,7 @@ class DatasetManager:
         if record is None:
             return False
 
+        # Remove registry record first.
         removed = self.registry.remove_dataset(dataset_id)
 
         if removed and delete_file:
@@ -830,34 +790,24 @@ class DatasetManager:
                 "validation_configuration"
             )
 
-            if configuration_metadata:
-                stored_configuration_path = (
-                    configuration_metadata.get("stored_path")
+            if isinstance(configuration_metadata, dict):
+
+                stored_path = configuration_metadata.get(
+                    "stored_path"
                 )
 
-                if stored_configuration_path:
-                    configuration_file = Path(
-                        stored_configuration_path
-                    )
+                if stored_path:
+                    configuration_file = Path(stored_path)
 
                     if configuration_file.exists():
                         configuration_file.unlink()
 
-                    configuration_directory = (
-                        configuration_file.parent
-                    )
-
-                    if configuration_directory.exists():
-                        try:
-                            configuration_directory.rmdir()
-                        except OSError:
-                            pass
+                    try:
+                        configuration_file.parent.rmdir()
+                    except OSError:
+                        pass
 
         return removed
-
-    # ==================================================
-    # REGISTRY EXPORT
-    # ==================================================
 
     def export_registry(self, output_path):
         records = self.registry.list_datasets()
@@ -874,4 +824,3 @@ class DatasetManager:
             )
 
         return str(path)
-
