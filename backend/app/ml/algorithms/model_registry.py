@@ -28,6 +28,9 @@ REGISTRY_DIR.mkdir(parents=True, exist_ok=True)
 def _safe_model_name(model_name):
     """Convert model name into a safe folder name."""
 
+    if not isinstance(model_name, str):
+        raise TypeError("Model name must be a string.")
+
     name = re.sub(
         r"[^a-zA-Z0-9_-]+",
         "_",
@@ -60,8 +63,6 @@ def _clear_explanation_cache():
         clear_explanation_cache()
 
     except ImportError:
-        # SHAP explanation module may not be available
-        # in environments that only use model registry.
         pass
 
 
@@ -106,17 +107,46 @@ def save_model_bundle(
     feature_names,
     metrics=None,
     best_parameters=None,
-    description=""
+    description="",
+    overwrite=True
 ):
-    """Save the complete fitted model pipeline and metadata."""
+    """
+    Save a fitted model and its metadata.
+
+    overwrite=True:
+        Preserve legacy behavior and allow replacement of an
+        existing registry directory.
+
+    overwrite=False:
+        Create a new registry directory exclusively. If the
+        directory already exists, raise FileExistsError without
+        changing any existing artifact.
+    """
+
+    if not isinstance(overwrite, bool):
+        raise TypeError("overwrite must be a boolean.")
 
     safe_name = _safe_model_name(model_name)
 
     model_dir = REGISTRY_DIR / safe_name
-    model_dir.mkdir(parents=True, exist_ok=True)
 
     model_path = model_dir / "model.joblib"
     metadata_path = model_dir / "metadata.json"
+
+    # Create the directory before writing anything.
+    # exist_ok=False makes no-overwrite registration exclusive.
+    if overwrite:
+        model_dir.mkdir(parents=True, exist_ok=True)
+        newly_created_directory = False
+    else:
+        try:
+            model_dir.mkdir(parents=True, exist_ok=False)
+            newly_created_directory = True
+        except FileExistsError:
+            raise FileExistsError(
+                f"Model registry entry already exists. "
+                f"Refusing to overwrite: {model_dir}"
+            ) from None
 
     metadata = {
         "model_name": model_name,
@@ -137,22 +167,43 @@ def save_model_bundle(
     temporary_model = model_dir / "model.tmp"
     temporary_metadata = model_dir / "metadata.tmp"
 
-    joblib.dump(model, temporary_model)
+    try:
+        joblib.dump(model, temporary_model)
 
-    with open(
-        temporary_metadata,
-        "w",
-        encoding="utf-8"
-    ) as file:
-        json.dump(
-            metadata,
-            file,
-            indent=4,
-            default=str
-        )
+        with open(
+            temporary_metadata,
+            "w",
+            encoding="utf-8"
+        ) as file:
+            json.dump(
+                metadata,
+                file,
+                indent=4,
+                default=str
+            )
 
-    temporary_model.replace(model_path)
-    temporary_metadata.replace(metadata_path)
+        temporary_model.replace(model_path)
+        temporary_metadata.replace(metadata_path)
+
+    except Exception:
+        # Remove temporary and partially written artifacts.
+        for path in (
+            temporary_model,
+            temporary_metadata,
+            model_path if newly_created_directory else None,
+            metadata_path if newly_created_directory else None
+        ):
+            if path is not None and path.exists() and path.is_file():
+                path.unlink()
+
+        # Remove only a directory created by this invocation.
+        if newly_created_directory and model_dir.exists():
+            try:
+                model_dir.rmdir()
+            except OSError:
+                pass
+
+        raise
 
     # Invalidate both caches after successful registration.
     clear_all_model_caches()
@@ -161,6 +212,7 @@ def save_model_bundle(
     print("Name:", model_name)
     print("Model:", model_path)
     print("Metadata:", metadata_path)
+    print("Overwrite enabled:", overwrite)
     print("Model and SHAP caches cleared.")
 
     return {
