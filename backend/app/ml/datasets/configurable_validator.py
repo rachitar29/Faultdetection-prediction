@@ -32,8 +32,11 @@ def load_validation_config(config_path):
         raise ValueError("Configuration must be a JSON object.")
 
     dataset_type = config.get("dataset_type")
+
     if not isinstance(dataset_type, str) or not dataset_type.strip():
-        raise ValueError("Configuration requires a non-empty dataset_type.")
+        raise ValueError(
+            "Configuration requires a non-empty dataset_type."
+        )
 
     defaults = {
         "required_columns": [],
@@ -50,12 +53,11 @@ def load_validation_config(config_path):
     for key, default in defaults.items():
         config.setdefault(key, default)
 
-    for key in (
-        "required_columns",
-        "identifier_columns",
-    ):
+    for key in ("required_columns", "identifier_columns"):
         if not isinstance(config[key], list):
-            raise ValueError(f"'{key}' must be a JSON array.")
+            raise ValueError(
+                f"'{key}' must be a JSON array."
+            )
 
     for key in (
         "sensors",
@@ -66,16 +68,21 @@ def load_validation_config(config_path):
         "target",
     ):
         if not isinstance(config[key], dict):
-            raise ValueError(f"'{key}' must be a JSON object.")
+            raise ValueError(
+                f"'{key}' must be a JSON object."
+            )
 
     if (
         not isinstance(config["min_rows"], int)
         or isinstance(config["min_rows"], bool)
         or config["min_rows"] < 1
     ):
-        raise ValueError("'min_rows' must be a positive integer.")
+        raise ValueError(
+            "'min_rows' must be a positive integer."
+        )
 
     for name, sensor in config["sensors"].items():
+
         if not isinstance(sensor, dict):
             raise ValueError(
                 f"Sensor configuration for '{name}' must be an object."
@@ -110,25 +117,31 @@ def load_validation_config(config_path):
             )
 
     for column, values in config["categorical_rules"].items():
+
         if not isinstance(values, list) or not values:
             raise ValueError(
-                f"Categorical rules for '{column}' must be a non-empty list."
+                f"Categorical rules for '{column}' "
+                "must be a non-empty list."
             )
 
     for column, policy in config["missing_value_policy"].items():
+
         normalized = str(policy).strip().lower()
+
         if normalized not in MISSING_POLICIES:
             raise ValueError(
-                f"Invalid missing-value policy for '{column}': {policy}"
+                f"Invalid missing-value policy for "
+                f"'{column}': {policy}"
             )
 
-    for section in ("timestamp", "sensor_status", "target"):
-        if not isinstance(config[section], dict):
-            raise ValueError(f"'{section}' must be an object.")
-
     target_column = config["target"].get("column")
-    if target_column is not None and not isinstance(target_column, str):
-        raise ValueError("Target column must be a string.")
+
+    if target_column is not None and not isinstance(
+        target_column, str
+    ):
+        raise ValueError(
+            "Target column must be a string."
+        )
 
     return config
 
@@ -145,9 +158,11 @@ def validate_configured_dataframe(
 
     training:
         Requires the configured target when one is defined.
+        Validates target labels and requires at least two classes.
 
     prediction:
         Does not require a target column or target labels.
+        Target-specific missing-value policies are ignored.
     """
 
     if mode not in VALIDATION_MODES:
@@ -157,14 +172,45 @@ def validate_configured_dataframe(
         )
 
     if not isinstance(dataframe, pd.DataFrame):
-        raise TypeError("Input must be a pandas DataFrame.")
+        raise TypeError(
+            "Input must be a pandas DataFrame."
+        )
+
+    if not isinstance(config, dict):
+        raise TypeError(
+            "Configuration must be a dictionary."
+        )
 
     errors = []
     warnings = []
 
-    required_columns = list(config.get("required_columns", []))
+    target_config = config.get("target", {})
+    timestamp_config = config.get("timestamp", {})
+    status_config = config.get("sensor_status", {})
+
+    target_column = target_config.get("column")
+    timestamp_column = timestamp_config.get("column")
+    status_column = status_config.get("column")
+
+    # --------------------------------------------------
+    # 1. Required columns
+    # --------------------------------------------------
+
+    required_columns = list(
+        config.get("required_columns", [])
+    )
+
+    # Prediction does not require the target column.
+    if mode == "prediction" and target_column:
+        required_columns = [
+            column
+            for column in required_columns
+            if column != target_column
+        ]
+
     missing_required = [
-        column for column in required_columns
+        column
+        for column in required_columns
         if column not in dataframe.columns
     ]
 
@@ -173,28 +219,15 @@ def validate_configured_dataframe(
             f"Required columns missing: {missing_required}"
         )
 
-    timestamp_config = config.get("timestamp", {})
-    status_config = config.get("sensor_status", {})
-    target_config = config.get("target", {})
+    # --------------------------------------------------
+    # 2. Enabled sensor configuration
+    # --------------------------------------------------
 
-    timestamp_column = timestamp_config.get("column")
-    status_column = status_config.get("column")
-    target_column = target_config.get("column")
-
-    # A prediction dataset may omit its target entirely.
-    effective_required = list(required_columns)
-
-    if mode == "prediction" and target_column:
-        effective_required = [
-            column for column in effective_required
-            if column != target_column
-        ]
-
-    # Validate configured sensors.
     sensor_ranges = {}
     missing_sensors = []
 
     for name, sensor in config.get("sensors", {}).items():
+
         if not sensor.get("enabled", True):
             continue
 
@@ -212,39 +245,59 @@ def validate_configured_dataframe(
             f"Configured sensor columns missing: {missing_sensors}"
         )
 
-    # The base validator performs numeric, categorical, timestamp,
-    # target and general dataset checks. Target checks are handled
-    # separately below to support prediction mode.
+    # --------------------------------------------------
+    # 3. General and sensor validation
+    # --------------------------------------------------
+
     base_result = validate_sensor_dataframe(
         df=dataframe,
         sensor_ranges=sensor_ranges,
-        categorical_rules=config.get("categorical_rules", {}),
+        categorical_rules=config.get(
+            "categorical_rules", {}
+        ),
         timestamp_column=timestamp_column,
         status_column=status_column,
         target_column=None,
         min_rows=config.get("min_rows", 10),
     )
 
-    errors.extend(base_result.get("errors", []))
-    warnings.extend(base_result.get("warnings", []))
+    errors.extend(
+        base_result.get("errors", [])
+    )
 
-    # Configured missing-value policies.
+    warnings.extend(
+        base_result.get("warnings", [])
+    )
+
+    # --------------------------------------------------
+    # 4. Missing-value policies
+    # --------------------------------------------------
+
     missing_report = {}
 
     for column, policy in config.get(
         "missing_value_policy", {}
     ).items():
 
+        # Prediction does not require target labels.
+        if mode == "prediction" and column == target_column:
+            continue
+
         policy = str(policy).strip().lower()
 
         if column not in dataframe.columns:
+
             if policy == "reject":
                 errors.append(
-                    f"Missing-value policy requires absent column '{column}'."
+                    f"Missing-value policy requires "
+                    f"absent column '{column}'."
                 )
+
             continue
 
-        missing_count = int(dataframe[column].isna().sum())
+        missing_count = int(
+            dataframe[column].isna().sum()
+        )
 
         missing_report[column] = {
             "missing_count": missing_count,
@@ -261,16 +314,24 @@ def validate_configured_dataframe(
 
         if policy == "reject":
             errors.append(message)
+
         elif policy == "warn":
             warnings.append(message)
 
-    # Timestamp validation.
+    # --------------------------------------------------
+    # 5. Timestamp validation
+    # --------------------------------------------------
+
     if timestamp_column:
+
         if timestamp_column not in dataframe.columns:
+
             if timestamp_config.get("required", True):
                 errors.append(
-                    f"Required timestamp column '{timestamp_column}' is missing."
+                    f"Required timestamp column "
+                    f"'{timestamp_column}' is missing."
                 )
+
         else:
             timestamps = pd.to_datetime(
                 dataframe[timestamp_column],
@@ -283,27 +344,40 @@ def validate_configured_dataframe(
                     & timestamps.isna()
                 ).sum()
             )
+
             missing_count = int(
                 dataframe[timestamp_column].isna().sum()
             )
 
             if invalid_count:
                 errors.append(
-                    f"{timestamp_column}: {invalid_count} invalid timestamps."
+                    f"{timestamp_column}: "
+                    f"{invalid_count} invalid timestamps."
                 )
 
-            if missing_count and timestamp_config.get("required", True):
+            if (
+                missing_count
+                and timestamp_config.get("required", True)
+            ):
                 errors.append(
-                    f"{timestamp_column}: {missing_count} missing timestamps."
+                    f"{timestamp_column}: "
+                    f"{missing_count} missing timestamps."
                 )
 
-    # Sensor status validation.
+    # --------------------------------------------------
+    # 6. Sensor status validation
+    # --------------------------------------------------
+
     if status_column:
+
         if status_column not in dataframe.columns:
+
             if status_config.get("required", False):
                 errors.append(
-                    f"Required sensor status column '{status_column}' is missing."
+                    f"Required sensor status column "
+                    f"'{status_column}' is missing."
                 )
+
         else:
             status_values = (
                 dataframe[status_column]
@@ -313,32 +387,37 @@ def validate_configured_dataframe(
                 .str.upper()
             )
 
-            allowed = [
+            allowed_statuses = {
                 str(value).strip().upper()
                 for value in status_config.get(
                     "allowed_values",
                     ["OK", "WARNING", "ERROR"],
                 )
-            ]
+            }
 
             nonempty = status_values != ""
-            invalid = nonempty & ~status_values.isin(allowed)
 
-            if invalid.any():
+            invalid_status = (
+                nonempty
+                & ~status_values.isin(allowed_statuses)
+            )
+
+            if invalid_status.any():
                 errors.append(
                     f"{status_column}: unexpected status values "
-                    f"{status_values[invalid].unique().tolist()}."
+                    f"{status_values[invalid_status].unique().tolist()}."
                 )
 
-            error_values = {
+            error_statuses = {
                 str(value).strip().upper()
                 for value in status_config.get(
-                    "error_values", ["ERROR"]
+                    "error_values",
+                    ["ERROR"],
                 )
             }
 
             error_count = int(
-                status_values.isin(error_values).sum()
+                status_values.isin(error_statuses).sum()
             )
 
             if error_count:
@@ -348,28 +427,44 @@ def validate_configured_dataframe(
                 )
 
             if status_config.get("required", False):
-                empty_count = int((status_values == "").sum())
+
+                empty_count = int(
+                    (status_values == "").sum()
+                )
+
                 if empty_count:
                     errors.append(
-                        f"{status_column}: {empty_count} missing or empty statuses."
+                        f"{status_column}: {empty_count} "
+                        "missing or empty statuses."
                     )
 
-    # Target validation.
+    # --------------------------------------------------
+    # 7. Target validation
+    # --------------------------------------------------
+
     if target_column and mode == "training":
+
         if target_column not in dataframe.columns:
             errors.append(
-                f"Target column '{target_column}' is missing for training."
+                f"Target column '{target_column}' "
+                "is missing for training."
             )
+
         else:
             target_values = dataframe[target_column]
-            allowed_labels = target_config.get("allowed_values")
+
+            allowed_labels = target_config.get(
+                "allowed_values"
+            )
 
             if target_values.isna().any():
                 errors.append(
-                    f"Target column '{target_column}' contains missing labels."
+                    f"Target column '{target_column}' "
+                    "contains missing labels."
                 )
 
             if allowed_labels is not None:
+
                 invalid_target = (
                     target_values.notna()
                     & ~target_values.isin(allowed_labels)
@@ -388,10 +483,14 @@ def validate_configured_dataframe(
                     "at least two distinct labels for training."
                 )
 
-    result = {
+    # --------------------------------------------------
+    # 8. Final validation report
+    # --------------------------------------------------
+
+    return {
         "valid": len(errors) == 0,
         "mode": mode,
-        "dataset_type": config["dataset_type"],
+        "dataset_type": config.get("dataset_type"),
         "file_name": file_name,
         "config_file": config_name,
         "rows": int(len(dataframe)),
@@ -399,11 +498,13 @@ def validate_configured_dataframe(
         "errors": errors,
         "warnings": warnings,
         "missing_value_checks": missing_report,
-        "sensor_checks": base_result.get("sensor_checks", {}),
-        "statistics": base_result.get("statistics", {}),
+        "sensor_checks": base_result.get(
+            "sensor_checks", {}
+        ),
+        "statistics": base_result.get(
+            "statistics", {}
+        ),
     }
-
-    return result
 
 
 def validate_configured_dataset(
@@ -414,6 +515,11 @@ def validate_configured_dataset(
     """Load and validate a dataset using an external JSON configuration."""
 
     try:
+        if mode not in VALIDATION_MODES:
+            raise ValueError(
+                f"Unsupported validation mode: {mode}"
+            )
+
         config = load_validation_config(config_path)
         dataframe = load_dataset(file_path)
 
