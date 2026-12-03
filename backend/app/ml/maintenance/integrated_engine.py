@@ -4,9 +4,9 @@ Unified Equipment Prediction Engine.
 
 Combines:
 - Supervised failure prediction
-- Anomaly detection
+- Optional anomaly detection
 - Risk assessment
-- SHAP explanations
+- Optional SHAP explanations
 - Optional NASA C-MAPSS RUL prediction
 
 AI4I and NASA C-MAPSS inputs remain separate.
@@ -30,17 +30,12 @@ from app.ml.maintenance.rul_prediction import (
 )
 
 
-# ==========================================
-# CONFIGURATION
-# ==========================================
-
 RISK_LEVELS = [
     "Low",
     "Medium",
     "High",
-    "Critical"
+    "Critical",
 ]
-
 
 RUL_CATEGORY_TO_RISK = {
     "LOW": "Low",
@@ -49,50 +44,38 @@ RUL_CATEGORY_TO_RISK = {
     "CRITICAL": "Critical",
 }
 
-
 MAINTENANCE_ACTIONS = {
-
     "Low": (
         "Routine",
         "Continue routine monitoring and follow the "
-        "manufacturer's maintenance schedule."
+        "manufacturer's maintenance schedule.",
     ),
-
     "Medium": (
         "Moderate",
         "Increase monitoring frequency and review "
-        "recent sensor readings."
+        "recent sensor readings.",
     ),
-
     "High": (
         "High",
         "Arrange an equipment inspection and investigate "
-        "the detected abnormal operating conditions."
+        "the detected abnormal operating conditions.",
     ),
-
     "Critical": (
         "Urgent",
         "Arrange urgent equipment inspection. Follow "
-        "approved site safety procedures."
+        "approved site safety procedures.",
     ),
 }
 
 
-# ==========================================
-# RUL RISK ESCALATION
-# ==========================================
-
 def apply_rul_risk_escalation(
     current_risk,
-    rul_prediction
+    rul_prediction,
 ):
     """
     Escalate risk when the RUL category indicates
-    greater urgency.
-
-    Risk can increase because of RUL but can never decrease.
+    greater urgency. Risk can never decrease.
     """
-
     if current_risk not in RISK_LEVELS:
         raise ValueError(
             f"Unknown current risk level: {current_risk}"
@@ -119,13 +102,8 @@ def apply_rul_risk_escalation(
 
     rul_risk = RUL_CATEGORY_TO_RISK[category]
 
-    current_index = RISK_LEVELS.index(
-        current_risk
-    )
-
-    rul_index = RISK_LEVELS.index(
-        rul_risk
-    )
+    current_index = RISK_LEVELS.index(current_risk)
+    rul_index = RISK_LEVELS.index(rul_risk)
 
     final_risk = RISK_LEVELS[
         max(current_index, rul_index)
@@ -133,24 +111,19 @@ def apply_rul_risk_escalation(
 
     return {
         "risk_level_before_rul": current_risk,
-
         "rul_risk_level": rul_risk,
-
         "risk_level": final_risk,
-
         "rul_escalation_applied": (
             final_risk != current_risk
         ),
     }
 
 
-# ==========================================
-# INTEGRATED EQUIPMENT PREDICTION
-# ==========================================
-
 def predict_equipment_condition(
     sensor_data,
-    rul_sensor_data=None
+    rul_sensor_data=None,
+    include_anomaly=True,
+    include_explanation=True,
 ):
     """
     Generate integrated equipment predictions.
@@ -161,15 +134,29 @@ def predict_equipment_condition(
     rul_sensor_data:
         Separate NASA C-MAPSS-compatible input.
 
+    include_anomaly:
+        Run all three anomaly detectors when True.
+
+    include_explanation:
+        Attempt SHAP explanations when True.
+
     Never pass AI4I sensor data to the NASA RUL model.
     """
+    if not isinstance(include_anomaly, bool):
+        raise TypeError(
+            "include_anomaly must be a boolean."
+        )
 
-    # ======================================
+    if not isinstance(include_explanation, bool):
+        raise TypeError(
+            "include_explanation must be a boolean."
+        )
+
     # STEP 1: SUPERVISED FAILURE PREDICTION
-    # ======================================
 
     prediction = predict_equipment_health(
-        sensor_data
+        sensor_data,
+        include_explanation=include_explanation,
     )
 
     if not isinstance(prediction, dict):
@@ -182,25 +169,22 @@ def predict_equipment_condition(
             "Failure prediction is missing failure_probability."
         )
 
-    # ======================================
-    # STEP 2: ANOMALY DETECTION
-    # ======================================
+    # STEP 2: OPTIONAL ANOMALY DETECTION
 
-    anomaly_results = detect_machine_anomalies(
-        sensor_data
-    )
+    if include_anomaly:
+        anomaly_results = detect_machine_anomalies(
+            sensor_data
+        )
 
-    # ======================================
-    # STEP 3: EXTRACT ANOMALY FLAGS
-    # ======================================
+        anomaly_flags = get_anomaly_flags(
+            anomaly_results
+        )
 
-    anomaly_flags = get_anomaly_flags(
-        anomaly_results
-    )
+    else:
+        anomaly_results = {}
+        anomaly_flags = None
 
-    # ======================================
-    # STEP 4: COMBINED RISK ASSESSMENT
-    # ======================================
+    # STEP 3: COMBINED OR CLASSIFIER-ONLY RISK ASSESSMENT
 
     risk_assessment = assess_equipment_risk(
         failure_probability=prediction["failure_probability"],
@@ -235,12 +219,9 @@ def predict_equipment_condition(
         risk_assessment["assessment_method"]
     )
 
-    # ======================================
-    # STEP 5: OPTIONAL NASA RUL PREDICTION
-    # ======================================
+    # STEP 4: OPTIONAL NASA RUL PREDICTION
 
     if rul_sensor_data is not None:
-
         rul_result = predict_single_machine_rul(
             rul_sensor_data
         )
@@ -256,81 +237,53 @@ def predict_equipment_condition(
         )
 
         result["rul_prediction"] = rul_result
-
         result["rul_available"] = True
-
         result.update(escalation)
 
-        # Update maintenance recommendation only
-        # when RUL increases the overall risk.
-
         if escalation["rul_escalation_applied"]:
-
             priority, recommendation = MAINTENANCE_ACTIONS[
                 escalation["risk_level"]
             ]
 
             result["maintenance_priority"] = priority
-
-            result["maintenance_recommendation"] = (
-                recommendation
-            )
+            result["maintenance_recommendation"] = recommendation
 
         result["risk_assessment_method"] += (
             " RUL-based escalation heuristic also applied."
         )
 
     else:
-
         result["rul_prediction"] = None
-
         result["rul_available"] = False
-
-        result["risk_level_before_rul"] = (
-            result["risk_level"]
-        )
-
+        result["risk_level_before_rul"] = result["risk_level"]
         result["rul_risk_level"] = None
-
         result["rul_escalation_applied"] = False
 
-    # ======================================
-    # STEP 6: EXPLANATION STATUS
-    # ======================================
+    # STEP 5: EXPLANATION STATUS
 
     explanation_status = prediction.get(
         "explanation_status",
-        "unavailable"
+        "unavailable",
     )
 
-    shap_available = (
-        explanation_status == "available"
-    )
+    result["shap_explanation_status"] = explanation_status
 
-    result["shap_explanation_status"] = (
-        explanation_status
-    )
-
-    # ======================================
-    # STEP 7: COMPONENT METADATA
-    # ======================================
+    # STEP 6: COMPONENT METADATA
 
     result["integrated_prediction"] = True
 
     result["prediction_components"] = {
-
         "failure_classification": True,
-
-        "anomaly_detection": True,
-
+        "anomaly_detection": include_anomaly,
         "combined_risk_assessment": True,
-
-        "shap_explanation": shap_available,
-
+        "shap_explanation": (
+            include_explanation
+            and explanation_status == "available"
+        ),
+        "explanation_requested": include_explanation,
         "remaining_useful_life": (
             rul_sensor_data is not None
         ),
-
         "rul_risk_escalation": (
             rul_sensor_data is not None
         ),
