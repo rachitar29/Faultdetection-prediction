@@ -1,153 +1,114 @@
 
 """
-Tests for the ML integration service.
+Central ML service interface.
 
-Uses mocked engine output to test integration logic
-without loading or modifying trained models.
+Connects the integration layer to the existing unified
+equipment prediction engine.
+
+No model training or duplicate prediction logic is implemented here.
 """
 
-import unittest
-from unittest.mock import patch
+from typing import Any, Dict, Union
 
-from app.ml.integration.ml_service import MLService
 from app.ml.integration.schemas import MLPredictionRequest
+from app.ml.integration.response_formatter import (
+    format_prediction_response,
+)
+from app.ml.maintenance.integrated_engine import (
+    predict_equipment_condition,
+)
 
 
-class TestMLService(unittest.TestCase):
+class MLService:
+    """Main interface for equipment ML predictions."""
 
-    def setUp(self):
-        self.service = MLService()
+    def predict(
+        self,
+        request: Union[MLPredictionRequest, Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        """
+        Generate an integrated equipment prediction.
 
-        self.sensor_data = {
-            "Air temperature [K]": 300.5,
-            "Process temperature [K]": 310.2,
-            "Rotational speed [rpm]": 1500,
-            "Torque [Nm]": 40,
-            "Tool wear [min]": 120,
-            "Type": "M",
-        }
+        Required:
+            sensor_data: AI4I-compatible sensor readings.
 
-        self.mock_engine_result = {
-            "model_name": "XGBoost",
-            "model_type": "supervised",
-            "failure_probability": 0.08,
-            "failure_probability_percent": 8.0,
-            "failure_predicted": False,
-            "decision_threshold": 0.5,
-            "risk_level": "Low",
-            "classifier_risk_level": "Low",
-            "health_score": 92.0,
-            "health_score_note": "Test health score",
-            "maintenance_priority": "Routine",
-            "maintenance_recommendation": "Continue routine monitoring.",
-            "top_factors": [],
-            "explanation_method": "SHAP",
-            "explained_class": 0,
-            "sensor_readings": self.sensor_data,
-            "prediction_timestamp": "2026-11-19T10:00:00+00:00",
-            "anomaly_results": {
-                "Isolation Forest": {
-                    "model_name": "Isolation Forest",
-                    "is_anomaly": False,
-                    "anomaly_score": 0.1,
-                    "optimized_threshold": 0.5,
-                    "threshold_source": "Saved validation threshold",
-                },
-                "Local Outlier Factor": {
-                    "model_name": "Local Outlier Factor",
-                    "is_anomaly": False,
-                    "anomaly_score": 0.2,
-                    "optimized_threshold": 0.5,
-                    "threshold_source": "Saved validation threshold",
-                },
-            },
-            "anomaly_assessment": {
-                "detectors_flagged": 0,
-                "anomaly_consensus": "Neither detector identified an anomaly.",
-            },
-            "risk_assessment_method": "Test heuristic",
-            "rul_prediction": None,
-            "rul_available": False,
-            "integrated_prediction": True,
-            "prediction_components": {
-                "failure_classification": True,
-                "anomaly_detection": True,
-                "combined_risk_assessment": True,
-                "shap_explanation": True,
-                "remaining_useful_life": False,
-            },
-        }
+        Optional:
+            equipment_id: Equipment identifier.
+            rul_sensor_data: Separate NASA-compatible input.
+            include_anomaly: Enable or disable anomaly detection.
+            include_explanation: Enable or disable SHAP.
+        """
+        # STEP 1: VALIDATE REQUEST TYPE
 
-    @patch("app.ml.integration.ml_service.predict_equipment_condition")
-    def test_prediction_with_dictionary(self, mock_engine):
+        if isinstance(request, dict):
+            request = MLPredictionRequest(**request)
 
-        mock_engine.return_value = self.mock_engine_result
+        if not isinstance(request, MLPredictionRequest):
+            raise TypeError(
+                "Request must be an MLPredictionRequest "
+                "or dictionary."
+            )
 
-        result = self.service.predict({
-            "sensor_data": self.sensor_data,
-            "equipment_id": "TEST-001",
-        })
+        # STEP 2: VALIDATE COMPONENT FLAGS
 
-        self.assertTrue(result["success"])
-        self.assertEqual(result["equipment_id"], "TEST-001")
-        self.assertEqual(result["failure_prediction"], "NORMAL")
-        self.assertEqual(result["risk_level"], "Low")
-        self.assertFalse(result["anomaly_detected"])
-        self.assertFalse(result["rul_available"])
+        if not isinstance(request.include_anomaly, bool):
+            raise TypeError(
+                "include_anomaly must be a boolean."
+            )
 
-        mock_engine.assert_called_once()
+        if not isinstance(request.include_explanation, bool):
+            raise TypeError(
+                "include_explanation must be a boolean."
+            )
 
-    @patch("app.ml.integration.ml_service.predict_equipment_condition")
-    def test_prediction_with_request_object(self, mock_engine):
+        # STEP 3: VALIDATE SENSOR INPUT
 
-        mock_engine.return_value = self.mock_engine_result
+        if not isinstance(request.sensor_data, dict):
+            raise TypeError(
+                "sensor_data must be a dictionary."
+            )
 
-        request = MLPredictionRequest(
-            sensor_data=self.sensor_data,
-            equipment_id="TEST-002",
+        if not request.sensor_data:
+            raise ValueError(
+                "sensor_data cannot be empty."
+            )
+
+        if request.rul_sensor_data is not None:
+            if not isinstance(request.rul_sensor_data, dict):
+                raise TypeError(
+                    "rul_sensor_data must be a dictionary or None."
+                )
+
+            if not request.rul_sensor_data:
+                raise ValueError(
+                    "rul_sensor_data cannot be an empty dictionary."
+                )
+
+        # STEP 4: CALL INTEGRATED ML ENGINE
+
+        raw_prediction = predict_equipment_condition(
+            sensor_data=request.sensor_data,
+            rul_sensor_data=request.rul_sensor_data,
+            include_anomaly=request.include_anomaly,
+            include_explanation=request.include_explanation,
         )
 
-        result = self.service.predict(request)
+        # STEP 5: VALIDATE ENGINE OUTPUT
 
-        self.assertTrue(result["success"])
-        self.assertEqual(result["equipment_id"], "TEST-002")
+        if not isinstance(raw_prediction, dict):
+            raise TypeError(
+                "The integrated prediction engine "
+                "must return a dictionary."
+            )
 
-    @patch("app.ml.integration.ml_service.predict_equipment_condition")
-    def test_anomaly_detection_mapping(self, mock_engine):
+        # STEP 6: FORMAT RESPONSE
 
-        engine_result = self.mock_engine_result.copy()
+        formatted_response = format_prediction_response(
+            prediction=raw_prediction,
+            equipment_id=request.equipment_id,
+        )
 
-        engine_result["anomaly_results"] = {
-            "Isolation Forest": {
-                "is_anomaly": True,
-                "anomaly_score": 0.8,
-            },
-            "Local Outlier Factor": {
-                "is_anomaly": False,
-                "anomaly_score": 0.2,
-            },
-        }
-
-        mock_engine.return_value = engine_result
-
-        result = self.service.predict({
-            "sensor_data": self.sensor_data,
-        })
-
-        self.assertTrue(result["anomaly_detected"])
-
-    def test_empty_sensor_data_rejected(self):
-
-        with self.assertRaises(ValueError):
-            self.service.predict({
-                "sensor_data": {},
-            })
-
-    def test_invalid_request_rejected(self):
-
-        with self.assertRaises(TypeError):
-            self.service.predict("invalid request")
+        return formatted_response
 
 
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
+ml_service = MLService()
