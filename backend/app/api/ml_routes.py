@@ -64,6 +64,8 @@ def predict_equipment(request: EquipmentPredictionRequest):
             "sensor_data": request.sensor_data,
             "equipment_id": request.equipment_id,
             "rul_sensor_data": request.rul_sensor_data,
+            "include_anomaly": request.include_anomaly,
+            "include_explanation": request.include_explanation,
         })
 
         return JSONResponse(
