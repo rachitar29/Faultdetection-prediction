@@ -2,16 +2,10 @@
 """
 Equipment Risk Assessment Module.
 
-Combines:
-1. Supervised failure probability.
-2. Optional three-detector anomaly consensus.
+Combines supervised failure probability with optional anomaly consensus.
 
-Anomaly scores are not probabilities. The service supplies
-boolean anomaly flags using validation thresholds.
-
-When anomaly detection is enabled, all three detector results
-are required. When disabled, classifier-only risk assessment
-is performed without anomaly escalation.
+Anomaly scores are not probabilities. Detector outputs are boolean flags
+based on saved validation thresholds.
 
 Risk escalation is a configurable project heuristic,
 not an industrial safety standard.
@@ -23,12 +17,7 @@ import math
 import numpy as np
 
 
-RISK_LEVELS = [
-    "Low",
-    "Medium",
-    "High",
-    "Critical",
-]
+RISK_LEVELS = ["Low", "Medium", "High", "Critical"]
 
 FAILURE_PROBABILITY_THRESHOLDS = {
     "low": 0.25,
@@ -70,105 +59,82 @@ def classify_failure_probability(probability):
 
 
 def validate_anomaly_results(anomaly_results):
-    """
-    Validate that all three anomaly detectors returned
-    explicit boolean results.
-
-    Supports Python bool and NumPy bool_.
-    """
+    """Validate explicit boolean results from all three detectors."""
     if not isinstance(anomaly_results, dict):
         raise TypeError(
             "Anomaly results must be a dictionary containing "
             "all three detector results."
         )
 
-    missing_detectors = [
-        model_name
-        for model_name in ANOMALY_DETECTORS
-        if model_name not in anomaly_results
+    missing = [
+        name for name in ANOMALY_DETECTORS
+        if name not in anomaly_results
     ]
 
-    if missing_detectors:
+    if missing:
         raise ValueError(
-            "Incomplete anomaly assessment. Missing detector "
-            "results: " + ", ".join(missing_detectors)
+            "Incomplete anomaly assessment. Missing detector results: "
+            + ", ".join(missing)
         )
 
     validated = {}
 
-    for model_name in ANOMALY_DETECTORS:
-        result = anomaly_results[model_name]
+    for name in ANOMALY_DETECTORS:
+        result = anomaly_results[name]
 
         if isinstance(result, dict):
             if "is_anomaly" not in result:
                 raise ValueError(
-                    f"{model_name} result is missing "
-                    "the 'is_anomaly' field."
+                    f"{name} result is missing the 'is_anomaly' field."
                 )
-
             result = result["is_anomaly"]
 
         if not isinstance(result, (bool, np.bool_)):
             raise ValueError(
-                f"{model_name} anomaly result must be boolean."
+                f"{name} anomaly result must be boolean."
             )
 
-        validated[model_name] = bool(result)
+        validated[name] = bool(result)
 
     return validated
 
 
 def determine_anomaly_status(anomaly_results):
     """Determine agreement between the three anomaly detectors."""
-    anomaly_results = validate_anomaly_results(
-        anomaly_results
-    )
+    anomaly_results = validate_anomaly_results(anomaly_results)
 
     detected_count = sum(anomaly_results.values())
-    total_detectors = len(ANOMALY_DETECTORS)
 
     if detected_count == 0:
         consensus_level = "None"
-        status = (
-            "No anomaly detector identified an anomaly."
-        )
-
+        status = "No anomaly detector identified an anomaly."
     elif detected_count == 1:
         consensus_level = "Single"
         status = (
-            "One anomaly detector identified unusual "
-            "sensor behaviour."
+            "One anomaly detector identified unusual sensor behaviour."
         )
-
     elif detected_count == 2:
         consensus_level = "Majority"
         status = (
-            "Two of three anomaly detectors identified "
-            "unusual sensor behaviour."
+            "Two of three anomaly detectors identified unusual "
+            "sensor behaviour."
         )
-
     else:
         consensus_level = "Unanimous"
         status = (
-            "All three anomaly detectors identified "
-            "unusual sensor behaviour."
+            "All three anomaly detectors identified unusual "
+            "sensor behaviour."
         )
 
     return {
-        "enabled": True,
-        "isolation_forest_anomaly": (
-            anomaly_results["Isolation Forest"]
-        ),
-        "lof_anomaly": (
-            anomaly_results["Local Outlier Factor"]
-        ),
-        "one_class_svm_anomaly": (
-            anomaly_results["One-Class SVM"]
-        ),
+        "isolation_forest_anomaly": anomaly_results["Isolation Forest"],
+        "lof_anomaly": anomaly_results["Local Outlier Factor"],
+        "one_class_svm_anomaly": anomaly_results["One-Class SVM"],
         "detectors_flagged": detected_count,
-        "total_detectors": total_detectors,
+        "total_detectors": len(ANOMALY_DETECTORS),
         "anomaly_consensus_level": consensus_level,
         "anomaly_consensus": status,
+        "enabled": True,
     }
 
 
@@ -194,16 +160,12 @@ def assess_equipment_risk(
     anomaly_results=None,
 ):
     """
-    Assess equipment risk.
+    Assess risk using classifier probability and optional anomaly results.
 
-    anomaly_results:
-        Dictionary - validate and use all three detectors.
-        None       - perform classifier-only assessment.
-
-    Anomaly escalation is applied only when all three
-    detector results are available and at least two flag
-    an anomaly.
+    anomaly_results=None means anomaly detection was intentionally disabled.
+    A supplied dictionary must contain all three detector results.
     """
+
     failure_probability = classify_probability_input(
         failure_probability
     )
@@ -215,46 +177,36 @@ def assess_equipment_risk(
     if anomaly_results is None:
         anomaly_info = {
             "enabled": False,
-            "detectors_flagged": None,
+            "detectors_flagged": 0,
             "total_detectors": 0,
             "anomaly_consensus_level": "Disabled",
             "anomaly_consensus": (
-                "Anomaly detection was disabled for this prediction."
+                "Anomaly detection was not requested. "
+                "Risk is based on supervised failure probability only."
             ),
         }
+        overall_risk = classifier_risk
 
         assessment_method = (
-            "Supervised failure probability only; "
-            "anomaly detection was disabled."
+            "Supervised failure probability only; anomaly detection disabled."
         )
 
     else:
-        anomaly_info = determine_anomaly_status(
-            anomaly_results
-        )
+        anomaly_info = determine_anomaly_status(anomaly_results)
+
+        overall_risk = classifier_risk
+
+        if anomaly_info["detectors_flagged"] >= 2:
+            current_index = RISK_LEVELS.index(classifier_risk)
+            overall_risk = RISK_LEVELS[
+                min(current_index + 1, len(RISK_LEVELS) - 1)
+            ]
 
         assessment_method = (
             "Supervised failure probability with "
             "three-detector majority-consensus "
             "anomaly escalation heuristic."
         )
-
-    overall_risk = classifier_risk
-
-    if (
-        anomaly_info["enabled"]
-        and anomaly_info["detectors_flagged"] >= 2
-    ):
-        current_index = RISK_LEVELS.index(
-            classifier_risk
-        )
-
-        overall_risk = RISK_LEVELS[
-            min(
-                current_index + 1,
-                len(RISK_LEVELS) - 1,
-            )
-        ]
 
     priority_map = {
         "Low": "Routine",
@@ -285,13 +237,9 @@ def assess_equipment_risk(
     return {
         "classifier_risk_level": classifier_risk,
         "overall_risk_level": overall_risk,
-        "failure_probability": round(
-            failure_probability,
-            4,
-        ),
+        "failure_probability": round(failure_probability, 4),
         "failure_probability_percent": round(
-            failure_probability * 100,
-            2,
+            failure_probability * 100, 2
         ),
         "anomaly_assessment": anomaly_info,
         "maintenance_priority": priority_map[overall_risk],
