@@ -1,6 +1,6 @@
 
 """
-Standardizes the existing integrated ML engine output.
+Standardizes the integrated ML engine output.
 
 Validates critical prediction fields and converts model results
 into a consistent JSON-safe response.
@@ -61,9 +61,7 @@ def make_json_safe(value: Any) -> Any:
 def _validate_prediction(prediction: dict) -> None:
     """Validate the minimum contract required from the ML engine."""
     if not isinstance(prediction, dict):
-        raise TypeError(
-            "Prediction engine output must be a dictionary."
-        )
+        raise TypeError("Prediction engine output must be a dictionary.")
 
     required_fields = [
         "failure_predicted",
@@ -73,8 +71,7 @@ def _validate_prediction(prediction: dict) -> None:
     ]
 
     missing = [
-        field
-        for field in required_fields
+        field for field in required_fields
         if field not in prediction
     ]
 
@@ -90,9 +87,7 @@ def _validate_prediction(prediction: dict) -> None:
         failure_predicted = failure_predicted.item()
 
     if not isinstance(failure_predicted, bool):
-        raise ValueError(
-            "failure_predicted must be a boolean."
-        )
+        raise ValueError("failure_predicted must be a boolean.")
 
     probability = prediction["failure_probability"]
 
@@ -109,65 +104,18 @@ def _validate_prediction(prediction: dict) -> None:
 
     probability = float(probability)
 
-    if not math.isfinite(probability):
+    if not math.isfinite(probability) or not 0.0 <= probability <= 1.0:
         raise ValueError(
-            "failure_probability must be finite."
-        )
-
-    if not 0.0 <= probability <= 1.0:
-        raise ValueError(
-            "failure_probability must be between 0 and 1."
+            "failure_probability must be finite and between 0 and 1."
         )
 
     risk_level = prediction["risk_level"]
 
-    if (
-        not isinstance(risk_level, str)
-        or risk_level not in VALID_RISK_LEVELS
-    ):
-        raise ValueError(
-            f"Invalid risk_level: {risk_level!r}."
-        )
+    if risk_level not in VALID_RISK_LEVELS:
+        raise ValueError(f"Invalid risk_level: {risk_level!r}.")
 
-    anomaly_results = prediction["anomaly_results"]
-
-    if not isinstance(anomaly_results, dict):
-        raise ValueError(
-            "anomaly_results must be a dictionary."
-        )
-
-    components = prediction.get(
-        "prediction_components",
-        {},
-    )
-
-    if not isinstance(components, dict):
-        raise ValueError(
-            "prediction_components must be a dictionary."
-        )
-
-    anomaly_enabled = components.get(
-        "anomaly_detection",
-        bool(anomaly_results),
-    )
-
-    if not isinstance(anomaly_enabled, bool):
-        raise ValueError(
-            "prediction_components.anomaly_detection "
-            "must be a boolean."
-        )
-
-    if anomaly_enabled and not anomaly_results:
-        raise ValueError(
-            "Anomaly detection is marked as enabled, "
-            "but no anomaly results were returned."
-        )
-
-    if not anomaly_enabled and anomaly_results:
-        raise ValueError(
-            "Anomaly results were returned even though "
-            "anomaly detection is marked as disabled."
-        )
+    if not isinstance(prediction["anomaly_results"], dict):
+        raise ValueError("anomaly_results must be a dictionary.")
 
     rul_available = prediction.get("rul_available", False)
 
@@ -175,22 +123,15 @@ def _validate_prediction(prediction: dict) -> None:
         rul_available = rul_available.item()
 
     if not isinstance(rul_available, bool):
-        raise ValueError(
-            "rul_available must be a boolean."
-        )
+        raise ValueError("rul_available must be a boolean.")
 
-    escalation = prediction.get(
-        "rul_escalation_applied",
-        False,
-    )
+    escalation = prediction.get("rul_escalation_applied", False)
 
     if hasattr(escalation, "item"):
         escalation = escalation.item()
 
     if not isinstance(escalation, bool):
-        raise ValueError(
-            "rul_escalation_applied must be a boolean."
-        )
+        raise ValueError("rul_escalation_applied must be a boolean.")
 
 
 def format_prediction_response(
@@ -201,49 +142,40 @@ def format_prediction_response(
     _validate_prediction(prediction)
 
     anomaly_results = prediction["anomaly_results"]
-
-    anomaly_assessment = prediction.get(
-        "anomaly_assessment",
-        {},
-    )
+    anomaly_assessment = prediction.get("anomaly_assessment", {})
 
     if not isinstance(anomaly_assessment, dict):
         anomaly_assessment = {}
 
-    components = prediction.get(
-        "prediction_components",
-        {},
-    )
+    components = prediction.get("prediction_components", {})
+
+    if not isinstance(components, dict):
+        components = {}
 
     anomaly_enabled = components.get(
         "anomaly_detection",
         bool(anomaly_results),
     )
 
-    if anomaly_enabled:
-        anomaly_detected = any(
+    anomaly_detected = (
+        any(
             result.get("is_anomaly", False)
             for result in anomaly_results.values()
             if isinstance(result, dict)
         )
-    else:
-        # None means no detector result was produced.
-        anomaly_detected = None
+        if anomaly_enabled
+        else False
+    )
 
     recommendations = []
-
-    recommendation = prediction.get(
-        "maintenance_recommendation"
-    )
+    recommendation = prediction.get("maintenance_recommendation")
 
     if recommendation:
         recommendations.append(str(recommendation))
 
     explanations = {
         "top_factors": prediction.get("top_factors", []),
-        "explanation_method": prediction.get(
-            "explanation_method"
-        ),
+        "explanation_method": prediction.get("explanation_method"),
         "explained_class": prediction.get("explained_class"),
         "explanation_status": prediction.get(
             "explanation_status",
@@ -254,9 +186,7 @@ def format_prediction_response(
     model_metadata = {
         "model_name": prediction.get("model_name"),
         "model_type": prediction.get("model_type"),
-        "decision_threshold": prediction.get(
-            "decision_threshold"
-        ),
+        "decision_threshold": prediction.get("decision_threshold"),
         "integrated_prediction": prediction.get(
             "integrated_prediction",
             False,
@@ -271,13 +201,8 @@ def format_prediction_response(
         ),
         "anomaly_results": anomaly_results,
         "health_score": prediction.get("health_score"),
-        "health_score_note": prediction.get(
-            "health_score_note"
-        ),
-        "sensor_readings": prediction.get(
-            "sensor_readings",
-            {},
-        ),
+        "health_score_note": prediction.get("health_score_note"),
+        "sensor_readings": prediction.get("sensor_readings", {}),
         "sensor_validation_warnings": prediction.get(
             "sensor_validation_warnings",
             [],
@@ -288,9 +213,7 @@ def format_prediction_response(
     }
 
     failure_prediction = (
-        "FAILURE"
-        if prediction["failure_predicted"]
-        else "NORMAL"
+        "FAILURE" if prediction["failure_predicted"] else "NORMAL"
     )
 
     risk_level = prediction["risk_level"]
@@ -298,23 +221,13 @@ def format_prediction_response(
     response = MLPredictionResponse(
         success=True,
         equipment_id=equipment_id,
-
         failure_prediction=failure_prediction,
-        failure_probability=float(
-            prediction["failure_probability"]
-        ),
-
+        failure_probability=float(prediction["failure_probability"]),
         risk_level=risk_level,
-
         anomaly_detected=anomaly_detected,
         anomaly_details=anomaly_results,
-
         rul_prediction=prediction.get("rul_prediction"),
-        rul_available=prediction.get(
-            "rul_available",
-            False,
-        ),
-
+        rul_available=prediction.get("rul_available", False),
         risk_level_before_rul=prediction.get(
             "risk_level_before_rul",
             risk_level,
@@ -324,15 +237,12 @@ def format_prediction_response(
             "rul_escalation_applied",
             False,
         ),
-
         recommendations=recommendations,
         explanations=explanations,
         model_metadata=model_metadata,
-
         timestamp=prediction.get(
             "prediction_timestamp"
         ) or datetime.now(timezone.utc).isoformat(),
-
         errors=[],
     )
 
