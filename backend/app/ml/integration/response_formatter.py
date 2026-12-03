@@ -1,3 +1,4 @@
+
 """
 Standardizes the existing integrated ML engine output.
 
@@ -24,7 +25,6 @@ VALID_RISK_LEVELS = {
 
 def make_json_safe(value: Any) -> Any:
     """Convert Python and ML values into JSON-safe values."""
-
     if is_dataclass(value):
         return make_json_safe(asdict(value))
 
@@ -60,7 +60,6 @@ def make_json_safe(value: Any) -> Any:
 
 def _validate_prediction(prediction: dict) -> None:
     """Validate the minimum contract required from the ML engine."""
-
     if not isinstance(prediction, dict):
         raise TypeError(
             "Prediction engine output must be a dictionary."
@@ -122,7 +121,10 @@ def _validate_prediction(prediction: dict) -> None:
 
     risk_level = prediction["risk_level"]
 
-    if risk_level not in VALID_RISK_LEVELS:
+    if (
+        not isinstance(risk_level, str)
+        or risk_level not in VALID_RISK_LEVELS
+    ):
         raise ValueError(
             f"Invalid risk_level: {risk_level!r}."
         )
@@ -134,11 +136,43 @@ def _validate_prediction(prediction: dict) -> None:
             "anomaly_results must be a dictionary."
         )
 
+    components = prediction.get(
+        "prediction_components",
+        {},
+    )
+
+    if not isinstance(components, dict):
+        raise ValueError(
+            "prediction_components must be a dictionary."
+        )
+
+    anomaly_enabled = components.get(
+        "anomaly_detection",
+        bool(anomaly_results),
+    )
+
+    if not isinstance(anomaly_enabled, bool):
+        raise ValueError(
+            "prediction_components.anomaly_detection "
+            "must be a boolean."
+        )
+
+    if anomaly_enabled and not anomaly_results:
+        raise ValueError(
+            "Anomaly detection is marked as enabled, "
+            "but no anomaly results were returned."
+        )
+
+    if not anomaly_enabled and anomaly_results:
+        raise ValueError(
+            "Anomaly results were returned even though "
+            "anomaly detection is marked as disabled."
+        )
+
     rul_available = prediction.get("rul_available", False)
 
-    if not isinstance(rul_available, bool):
-        if hasattr(rul_available, "item"):
-            rul_available = rul_available.item()
+    if hasattr(rul_available, "item"):
+        rul_available = rul_available.item()
 
     if not isinstance(rul_available, bool):
         raise ValueError(
@@ -163,13 +197,11 @@ def format_prediction_response(
     prediction: dict,
     equipment_id: str | None = None,
 ) -> dict:
-    """
-    Convert integrated engine output into a standardized response.
-    """
-
+    """Convert integrated engine output into a standardized response."""
     _validate_prediction(prediction)
 
     anomaly_results = prediction["anomaly_results"]
+
     anomaly_assessment = prediction.get(
         "anomaly_assessment",
         {},
@@ -178,11 +210,25 @@ def format_prediction_response(
     if not isinstance(anomaly_assessment, dict):
         anomaly_assessment = {}
 
-    anomaly_detected = any(
-        result.get("is_anomaly", False)
-        for result in anomaly_results.values()
-        if isinstance(result, dict)
+    components = prediction.get(
+        "prediction_components",
+        {},
     )
+
+    anomaly_enabled = components.get(
+        "anomaly_detection",
+        bool(anomaly_results),
+    )
+
+    if anomaly_enabled:
+        anomaly_detected = any(
+            result.get("is_anomaly", False)
+            for result in anomaly_results.values()
+            if isinstance(result, dict)
+        )
+    else:
+        # None means no detector result was produced.
+        anomaly_detected = None
 
     recommendations = []
 
@@ -199,6 +245,10 @@ def format_prediction_response(
             "explanation_method"
         ),
         "explained_class": prediction.get("explained_class"),
+        "explanation_status": prediction.get(
+            "explanation_status",
+            "unavailable",
+        ),
     }
 
     model_metadata = {
@@ -211,10 +261,7 @@ def format_prediction_response(
             "integrated_prediction",
             False,
         ),
-        "prediction_components": prediction.get(
-            "prediction_components",
-            {},
-        ),
+        "prediction_components": components,
         "classifier_risk_level": prediction.get(
             "classifier_risk_level"
         ),
@@ -230,6 +277,10 @@ def format_prediction_response(
         "sensor_readings": prediction.get(
             "sensor_readings",
             {},
+        ),
+        "sensor_validation_warnings": prediction.get(
+            "sensor_validation_warnings",
+            [],
         ),
         "maintenance_priority": prediction.get(
             "maintenance_priority"
