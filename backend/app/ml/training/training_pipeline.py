@@ -1,6 +1,7 @@
 
 from pathlib import Path
 import re
+import uuid
 
 import numpy as np
 import pandas as pd
@@ -15,12 +16,21 @@ from sklearn.metrics import (
     precision_recall_curve
 )
 
-from app.ml.data.data_loader import load_dataset
+from app.ml.datasets.training_dataset_loader import (
+    load_training_dataset
+)
 from app.ml.data.dynamic_preprocessor import DynamicDatasetPreprocessor
 from app.ml.training.model_selector import select_models
 from app.ml.algorithms.anomaly_detection import get_anomaly_scores
-from app.ml.algorithms.model_registry import save_model_bundle
+from app.ml.algorithms.model_registry import (
+    REGISTRY_DIR,
+    save_model_bundle
+)
 
+
+# ==========================================
+# MODEL BUNDLE
+# ==========================================
 
 class DatasetModelBundle:
     """Prediction wrapper accepting raw DataFrames."""
@@ -42,6 +52,10 @@ class DatasetModelBundle:
         return self.estimator.decision_function(self._prepare(X))
 
 
+# ==========================================
+# GENERAL HELPERS
+# ==========================================
+
 def _safe_name(value):
     name = re.sub(
         r"[^a-zA-Z0-9_-]+",
@@ -50,7 +64,7 @@ def _safe_name(value):
     ).strip("_")
 
     if not name:
-        raise ValueError("Dataset name cannot be empty.")
+        raise ValueError("Name cannot be empty.")
 
     return name
 
@@ -67,6 +81,31 @@ def _get_target(config):
     return config.get("target_column")
 
 
+def _create_run_identity(dataset_sha256, config_sha256):
+    """
+    Create a unique identity for this dataset/configuration run.
+
+    Hash prefixes make the source identity visible in artifact names.
+    The random suffix prevents collisions between separate runs using
+    the same dataset and configuration.
+    """
+
+    if not dataset_sha256 or not config_sha256:
+        raise ValueError(
+            "Dataset and configuration SHA-256 hashes are required."
+        )
+
+    return (
+        f"d{dataset_sha256[:12]}_"
+        f"c{config_sha256[:12]}_"
+        f"r{uuid.uuid4().hex[:10]}"
+    )
+
+
+# ==========================================
+# DATA SPLITTING
+# ==========================================
+
 def _split_dataset(
     df,
     target_column,
@@ -74,15 +113,20 @@ def _split_dataset(
     validation_size=0.20,
     random_state=42
 ):
-    """Create stratified 60/20/20 train/validation/test splits."""
+    """Create stratified train/validation/test splits."""
 
     if not target_column or target_column not in df.columns:
         raise ValueError(
             f"Valid target column required: {target_column}"
         )
 
-    if test_size <= 0 or validation_size <= 0:
-        raise ValueError("Split proportions must be greater than zero.")
+    if not 0 < test_size < 1:
+        raise ValueError("test_size must be between 0 and 1.")
+
+    if not 0 < validation_size < 1:
+        raise ValueError(
+            "validation_size must be between 0 and 1."
+        )
 
     if test_size + validation_size >= 1:
         raise ValueError(
@@ -130,13 +174,18 @@ def _split_dataset(
     return X_train, X_val, X_test, y_train, y_val, y_test
 
 
+# ==========================================
+# CLASSIFICATION HELPERS
+# ==========================================
+
 def _get_positive_probability(model, X):
     probabilities = model.predict_proba(X)
-
     classes = list(model.classes_)
 
     if 1 not in classes:
-        raise ValueError("Model does not contain positive class 1.")
+        raise ValueError(
+            "Model does not contain positive class 1."
+        )
 
     positive_index = classes.index(1)
 
@@ -173,7 +222,7 @@ def _select_threshold(y_true, scores):
 def _calculate_metrics(y_true, predictions, scores):
     """Calculate classification evaluation metrics."""
 
-    metrics: dict[str, float | None] = {
+    metrics = {
         "accuracy": float(
             accuracy_score(y_true, predictions)
         ),
@@ -212,7 +261,6 @@ def _calculate_metrics(y_true, predictions, scores):
 
 def _classification_metrics(model, X, y, threshold):
     probabilities = _get_positive_probability(model, X)
-
     predictions = (probabilities >= threshold).astype(int)
 
     return _calculate_metrics(
@@ -224,7 +272,6 @@ def _classification_metrics(model, X, y, threshold):
 
 def _anomaly_metrics(model, X, y, threshold):
     scores = get_anomaly_scores(model, X)
-
     predictions = (scores >= threshold).astype(int)
 
     return _calculate_metrics(
@@ -234,21 +281,32 @@ def _anomaly_metrics(model, X, y, threshold):
     )
 
 
+# ==========================================
+# TRAIN DATASET
+# ==========================================
+
 def train_dataset(
-    dataset_path,
-    config_path,
-    dataset_name,
+    dataset_path=None,
+    config_path=None,
+    dataset_name="dataset",
     test_size=0.20,
     random_state=42,
     tasks=("classification", "anomaly_detection"),
     save_models=True,
-    validation_size=0.20
+    validation_size=0.20,
+    dataset_id=None,
+    artifact_root=None
 ):
     """
-    Train and evaluate models using 60/20/20 splitting.
+    Train and evaluate models using verified dataset loading
+    and train/validation/test separation.
+
+    Dataset input:
+        Either direct dataset_path + config_path, or a registered
+        dataset_id. Do not mix the two input methods.
 
     Training data:
-        Used for fitting models.
+        Used for fitting preprocessing and models.
 
     Validation data:
         Used for threshold optimization.
@@ -257,29 +315,121 @@ def train_dataset(
         Used only for final evaluation.
 
     Anomaly models do not use target labels during fitting.
+
+    Every saved model receives a unique run-specific registry name.
+    Model registration uses overwrite=False.
     """
 
-    dataset_path = Path(dataset_path)
-    config_path = Path(config_path)
+    # --------------------------------------
+    # Validate task selection
+    # --------------------------------------
 
-    if not dataset_path.exists():
-        raise FileNotFoundError(
-            f"Dataset not found: {dataset_path}"
+    if isinstance(tasks, str):
+        raise TypeError(
+            "tasks must be a tuple, list, or set of task names."
         )
 
-    if not config_path.exists():
-        raise FileNotFoundError(
-            f"Dataset configuration not found: {config_path}"
+    if not isinstance(tasks, (tuple, list, set)):
+        raise TypeError(
+            "tasks must be a tuple, list, or set."
         )
 
-    df = load_dataset(dataset_path)
+    tasks = tuple(tasks)
+
+    supported_tasks = {
+        "classification",
+        "anomaly_detection"
+    }
+
+    unsupported_tasks = set(tasks) - supported_tasks
+
+    if unsupported_tasks:
+        raise ValueError(
+            f"Unsupported tasks: {sorted(unsupported_tasks)}"
+        )
+
+    if not tasks:
+        raise ValueError("At least one training task is required.")
+
+    # --------------------------------------
+    # Load and verify dataset
+    # --------------------------------------
+
+    if dataset_id is not None:
+
+        if dataset_path is not None:
+            raise ValueError(
+                "Do not provide dataset_path with dataset_id."
+            )
+
+        loaded = load_training_dataset(
+            dataset_id=dataset_id,
+            artifact_root=artifact_root,
+            expected_config_path=config_path
+        )
+
+    else:
+
+        if dataset_path is None or config_path is None:
+            raise ValueError(
+                "Provide both dataset_path and config_path, "
+                "or provide a registered dataset_id."
+            )
+
+        loaded = load_training_dataset(
+            dataset_path=dataset_path,
+            config_path=config_path
+        )
+
+    df = loaded["dataframe"]
+    config = loaded["config"]
+    target_column = loaded["target_column"]
+
+    verified_dataset_path = Path(loaded["dataset_path"])
+    verified_config_path = Path(loaded["config_path"])
+
+    dataset_sha256 = loaded["dataset_sha256"]
+    config_sha256 = loaded["config_sha256"]
 
     if df.empty:
         raise ValueError("Dataset is empty.")
 
-    processor = DynamicDatasetPreprocessor(config_path)
+    if not target_column:
+        raise ValueError(
+            "Verified dataset loader did not return a target column."
+        )
 
-    target_column = processor.target_column
+    configured_target = _get_target(config)
+
+    if configured_target != target_column:
+        raise ValueError(
+            "Loaded target column does not match the configuration."
+        )
+
+    # --------------------------------------
+    # Create unique run identity
+    # --------------------------------------
+
+    dataset_slug = _safe_name(dataset_name)
+
+    run_identity = _create_run_identity(
+        dataset_sha256,
+        config_sha256
+    )
+
+    # --------------------------------------
+    # Initialize dynamic preprocessing
+    # --------------------------------------
+
+    processor = DynamicDatasetPreprocessor(
+        verified_config_path
+    )
+
+    if processor.target_column != target_column:
+        raise ValueError(
+            "Preprocessor target column does not match "
+            "the verified dataset target."
+        )
 
     (
         X_train,
@@ -305,29 +455,40 @@ def train_dataset(
     raw_X_val = processor._prepare_input(X_val)
     raw_X_test = processor._prepare_input(X_test)
 
-    dataset_slug = _safe_name(dataset_name)
+    training_fraction = 1 - test_size - validation_size
 
     results = {
         "dataset_name": dataset_name,
-        "dataset_path": str(dataset_path),
+        "dataset_id": loaded.get("dataset_id"),
+        "dataset_type": loaded.get("dataset_type"),
+        "dataset_path": str(verified_dataset_path),
+        "config_path": str(verified_config_path),
         "target_column": target_column,
+        "dataset_sha256": dataset_sha256,
+        "config_sha256": config_sha256,
+        "run_identity": run_identity,
         "rows": int(len(df)),
         "training_rows": int(len(X_train)),
         "validation_rows": int(len(X_val)),
         "testing_rows": int(len(X_test)),
         "split": {
-            "training": 0.60,
-            "validation": 0.20,
-            "testing": 0.20
+            "training": training_fraction,
+            "validation": validation_size,
+            "testing": test_size
         },
-        "feature_columns": processor.feature_columns,
-        "numeric_features": processor.numeric_columns,
-        "categorical_features": processor.categorical_columns,
+        "feature_columns": list(processor.feature_columns),
+        "numeric_features": list(processor.numeric_columns),
+        "categorical_features": list(processor.categorical_columns),
+        "validation_reports": loaded.get("validation_reports"),
+        "validation_warnings": loaded.get("warnings", []),
         "models": {},
-        "errors": {}
+        "errors": {},
+        "saved_artifacts": []
     }
 
-    # ---------------- CLASSIFICATION ----------------
+    # ======================================
+    # CLASSIFICATION
+    # ======================================
 
     if "classification" in tasks:
 
@@ -350,6 +511,7 @@ def train_dataset(
                 )
 
                 for model_name, estimator in classification_models.items():
+
                     try:
                         print(
                             f"\nTraining {model_name} for {dataset_name}"
@@ -357,7 +519,7 @@ def train_dataset(
 
                         estimator.fit(raw_X_train, y_train)
 
-                        # Select threshold using validation data.
+                        # Threshold selection uses validation data only.
                         val_scores = _get_positive_probability(
                             estimator,
                             raw_X_val
@@ -390,11 +552,13 @@ def train_dataset(
 
                         registry_name = (
                             f"{dataset_slug}_"
-                            f"{_safe_name(model_name)}_60_20_20"
+                            f"{run_identity}_"
+                            f"60_20_20_"
+                            f"{_safe_name(model_name)}"
                         )
 
                         if save_models:
-                            save_model_bundle(
+                            saved = save_model_bundle(
                                 model_name=registry_name,
                                 model=bundle,
                                 threshold=threshold,
@@ -403,9 +567,22 @@ def train_dataset(
                                 metrics=metrics,
                                 description=(
                                     f"{model_name} trained for "
-                                    f"{dataset_name} using 60/20/20 split."
-                                )
+                                    f"{dataset_name} using "
+                                    f"60/20/20 split. "
+                                    f"Dataset SHA-256: {dataset_sha256}. "
+                                    f"Config SHA-256: {config_sha256}."
+                                ),
+                                overwrite=False
                             )
+
+                            results["saved_artifacts"].append({
+                                "type": "model",
+                                "model_name": registry_name,
+                                "model_path": str(saved["model_path"]),
+                                "metadata_path": str(
+                                    saved["metadata_path"]
+                                )
+                            })
 
                         results["models"][registry_name] = {
                             "algorithm": model_name,
@@ -424,7 +601,9 @@ def train_dataset(
             except Exception as exc:
                 results["errors"]["classification"] = str(exc)
 
-    # ---------------- ANOMALY DETECTION ----------------
+    # ======================================
+    # ANOMALY DETECTION
+    # ======================================
 
     if "anomaly_detection" in tasks:
 
@@ -435,6 +614,7 @@ def train_dataset(
             )
 
             for model_name, estimator in anomaly_models.items():
+
                 try:
                     print(
                         f"\nTraining {model_name} for {dataset_name}"
@@ -443,7 +623,7 @@ def train_dataset(
                     # Labels are NOT used during model fitting.
                     estimator.fit(raw_X_train)
 
-                    # Calibrate anomaly threshold on validation labels.
+                    # Calibrate anomaly threshold using validation labels.
                     val_scores = get_anomaly_scores(
                         estimator,
                         raw_X_val
@@ -468,11 +648,13 @@ def train_dataset(
 
                     registry_name = (
                         f"{dataset_slug}_"
-                        f"{_safe_name(model_name)}_60_20_20"
+                        f"{run_identity}_"
+                        f"60_20_20_"
+                        f"{_safe_name(model_name)}"
                     )
 
                     if save_models:
-                        save_model_bundle(
+                        saved = save_model_bundle(
                             model_name=registry_name,
                             model=bundle,
                             threshold=threshold,
@@ -481,10 +663,23 @@ def train_dataset(
                             metrics=metrics,
                             description=(
                                 f"{model_name} trained for "
-                                f"{dataset_name} using 60/20/20 split. "
-                                "Labels were not used during fitting."
-                            )
+                                f"{dataset_name} using "
+                                f"60/20/20 split. "
+                                "Labels were not used during fitting. "
+                                f"Dataset SHA-256: {dataset_sha256}. "
+                                f"Config SHA-256: {config_sha256}."
+                            ),
+                            overwrite=False
                         )
+
+                        results["saved_artifacts"].append({
+                            "type": "model",
+                            "model_name": registry_name,
+                            "model_path": str(saved["model_path"]),
+                            "metadata_path": str(
+                                saved["metadata_path"]
+                            )
+                        })
 
                     results["models"][registry_name] = {
                         "algorithm": model_name,
@@ -502,20 +697,57 @@ def train_dataset(
         except Exception as exc:
             results["errors"]["anomaly_detection"] = str(exc)
 
-    # Save a separate preprocessor artifact.
+    # ======================================
+    # SAVE SEPARATE PREPROCESSOR ARTIFACT
+    # ======================================
+
     if save_models:
-        from app.ml.algorithms.model_registry import REGISTRY_DIR
+
+        REGISTRY_DIR.mkdir(
+            parents=True,
+            exist_ok=True
+        )
 
         preprocessor_path = (
             REGISTRY_DIR
-            / f"{dataset_slug}_preprocessor_60_20_20.joblib"
+            / (
+                f"{dataset_slug}_"
+                f"{run_identity}_"
+                "preprocessor_60_20_20.joblib"
+            )
         )
 
-        processor.save(preprocessor_path)
+        # Refuse to overwrite an existing preprocessor artifact.
+        if preprocessor_path.exists():
+            results["errors"]["preprocessor"] = (
+                "Preprocessor artifact already exists. "
+                f"Refusing to overwrite: {preprocessor_path}"
+            )
+        else:
+            try:
+                processor.save(preprocessor_path)
 
-        results["preprocessor_path"] = str(
-            preprocessor_path
-        )
+                if not preprocessor_path.exists():
+                    raise FileNotFoundError(
+                        "Preprocessor save completed without "
+                        "creating the expected artifact."
+                    )
+
+                results["preprocessor_path"] = str(
+                    preprocessor_path
+                )
+
+                results["saved_artifacts"].append({
+                    "type": "preprocessor",
+                    "path": str(preprocessor_path)
+                })
+
+            except Exception as exc:
+                results["errors"]["preprocessor"] = str(exc)
+
+    # ======================================
+    # FINAL SUMMARY
+    # ======================================
 
     results["successful_models"] = len(results["models"])
     results["failed_components"] = len(results["errors"])
