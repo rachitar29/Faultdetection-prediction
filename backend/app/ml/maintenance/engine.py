@@ -112,6 +112,7 @@ def generate_recommendation(risk_level, failure_predicted):
 
 
 def generate_safe_explanation(sensor_data):
+    """Generate a SHAP explanation without failing the prediction."""
     try:
         explanation = explain_machine_prediction(
             sensor_data=sensor_data,
@@ -141,7 +142,24 @@ def generate_safe_explanation(sensor_data):
         }
 
 
-def predict_equipment_health(sensor_data):
+def predict_equipment_health(
+    sensor_data,
+    include_explanation=True,
+):
+    """
+    Generate supervised equipment failure prediction.
+
+    include_explanation:
+        True  - attempt SHAP explanation.
+        False - skip SHAP completely.
+
+    Failure classification runs in both modes.
+    """
+    if not isinstance(include_explanation, bool):
+        raise TypeError(
+            "include_explanation must be a boolean."
+        )
+
     validated_data, validation_warnings = validate_sensor_data(
         sensor_data,
         return_warnings=True,
@@ -190,7 +208,15 @@ def predict_equipment_health(sensor_data):
         failure_predicted,
     )
 
-    explanation = generate_safe_explanation(validated_data)
+    if include_explanation:
+        explanation = generate_safe_explanation(validated_data)
+    else:
+        explanation = {
+            "top_factors": [],
+            "explanation_method": "Disabled",
+            "explained_class": "Machine failure",
+            "explanation_status": "disabled",
+        }
 
     return {
         "model_name": metadata["model_name"],
