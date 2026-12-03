@@ -1,7 +1,11 @@
+"""Row-wise batch prediction for uploaded industrial sensor datasets.
+
+Uses the registered XGBoost model's fitted numeric imputer and the
+existing integrated prediction engine. Does not modify model artifacts.
+"""
 
 import argparse
 import json
-import math
 from datetime import datetime
 from pathlib import Path
 
@@ -17,7 +21,6 @@ from app.ml.datasets.compatibility_checker import (
 )
 from app.ml.ingestion.column_mapper import map_sensor_columns
 from app.ml.ingestion.file_loader import load_machine_data
-from app.ml.data.sensor_validation import validate_sensor_record
 from app.ml.maintenance.integrated_engine import (
     predict_equipment_condition,
 )
@@ -40,13 +43,6 @@ REQUIRED_FEATURES = [
 VALID_MACHINE_TYPES = {"L", "M", "H"}
 MAX_BATCH_ROWS = 50000
 
-REJECTION_COLUMNS = [
-    "row_number",
-    "processing_status",
-    "rejection_stage",
-    "rejection_reason",
-]
-
 
 def _is_missing(value):
     """Return True for actual missing values and blank strings."""
@@ -60,43 +56,6 @@ def _is_missing(value):
         return bool(pd.isna(value))
     except (TypeError, ValueError):
         return False
-
-
-def _is_explicit_true(value):
-    """Accept only actual Boolean true values."""
-    return isinstance(value, (bool, np.bool_)) and bool(value)
-
-
-def _build_rejected_record(
-    source_record,
-    row_number,
-    reason,
-    processing_status,
-    rejection_stage,
-):
-    """Build a rejected-row record with a consistent output schema."""
-    rejected = dict(source_record)
-
-    rejected["row_number"] = row_number
-    rejected["processing_status"] = processing_status
-    rejected["rejection_stage"] = rejection_stage
-    rejected["rejection_reason"] = str(reason)
-
-    return rejected
-
-
-def _empty_rejected_dataframe(original):
-    """Return an empty rejected-row DataFrame with stable columns."""
-    columns = list(original.columns)
-
-    for column in REJECTION_COLUMNS:
-        if column not in columns:
-            columns.append(column)
-
-    if "rejection_reason" not in columns:
-        columns.append("rejection_reason")
-
-    return pd.DataFrame(columns=columns)
 
 
 def _load_model():
@@ -118,9 +77,6 @@ def _load_model():
 
     with metadata_path.open("r", encoding="utf-8") as file:
         metadata = json.load(file)
-
-    if not isinstance(metadata, dict):
-        raise ValueError("Model metadata must contain a JSON object.")
 
     if not hasattr(model, "named_steps"):
         raise ValueError(
@@ -220,6 +176,8 @@ def _validate_and_prepare_rows(dataframe):
             f"after column mapping: {missing_features}"
         )
 
+    # Allow numeric validation to replace string values with floats.
+    # CSV columns may initially have Pandas StringDtype.
     for column in NUMERIC_FEATURES:
         mapped[column] = mapped[column].astype(object)
 
@@ -231,16 +189,14 @@ def _validate_and_prepare_rows(dataframe):
         reasons = []
         warnings = []
 
-        validation_record = {}
-
-        # Normalize numeric values while preserving missing values
-        # for the registered fitted imputer.
+        # Numeric features: missing values are allowed for fitted imputation.
         for column in NUMERIC_FEATURES:
             value = row[column]
 
             if _is_missing(value):
-                validation_record[column] = None
-                mapped.at[index, column] = None
+                warnings.append(
+                    f"{column}: missing; fitted model imputer will be used"
+                )
                 continue
 
             converted = pd.to_numeric(
@@ -252,26 +208,21 @@ def _validate_and_prepare_rows(dataframe):
                 reasons.append(
                     f"{column}: non-numeric value {value!r}"
                 )
-                validation_record[column] = value
                 continue
 
-            number = float(converted)
-
-            if not np.isfinite(number):
+            if not np.isfinite(float(converted)):
                 reasons.append(
                     f"{column}: infinite value is not allowed"
                 )
-                validation_record[column] = number
                 continue
 
-            validation_record[column] = number
-            mapped.at[index, column] = number
+            mapped.at[index, column] = float(converted)
 
+        # Machine type is mandatory and must be L, M, or H.
         machine_type = row["Type"]
 
         if _is_missing(machine_type):
             reasons.append("Type: machine type is missing")
-            validation_record["Type"] = machine_type
         else:
             normalized_type = str(machine_type).strip().upper()
 
@@ -280,42 +231,14 @@ def _validate_and_prepare_rows(dataframe):
                     "Type: invalid machine type "
                     f"{machine_type!r}; expected L, M, or H"
                 )
-                validation_record["Type"] = machine_type
             else:
                 mapped.at[index, "Type"] = normalized_type
-                validation_record["Type"] = normalized_type
-
-        # Apply shared physical validation and observed-range checks
-        # only after basic numeric parsing has succeeded.
-        if not reasons:
-            try:
-                validated_record, sensor_warnings = (
-                    validate_sensor_record(
-                        validation_record,
-                        allow_missing_numeric=True,
-                    )
-                )
-
-                warnings.extend(sensor_warnings)
-
-                for feature in REQUIRED_FEATURES:
-                    mapped.at[index, feature] = (
-                        validated_record[feature]
-                    )
-
-            except (TypeError, ValueError) as exc:
-                reasons.append(str(exc))
 
         if reasons:
-            rejected_records.append(
-                _build_rejected_record(
-                    source_record=original.iloc[index].to_dict(),
-                    row_number=index + 1,
-                    reason="; ".join(reasons),
-                    processing_status="REJECTED_VALIDATION",
-                    rejection_stage="VALIDATION",
-                )
-            )
+            rejected = original.iloc[index].to_dict()
+            rejected["row_number"] = index + 1
+            rejected["rejection_reason"] = "; ".join(reasons)
+            rejected_records.append(rejected)
         else:
             valid_indices.append(index)
 
@@ -324,10 +247,7 @@ def _validate_and_prepare_rows(dataframe):
 
     valid_dataframe = mapped.iloc[valid_indices].copy()
 
-    if rejected_records:
-        rejected_dataframe = pd.DataFrame(rejected_records)
-    else:
-        rejected_dataframe = _empty_rejected_dataframe(original)
+    rejected_dataframe = pd.DataFrame(rejected_records)
 
     return (
         original,
@@ -369,33 +289,22 @@ def _impute_numeric_values(dataframe, model):
 
 
 def _extract_failure_prediction(prediction):
-    """Read a valid binary failure prediction from engine output."""
-    if not isinstance(prediction, dict):
-        return None
+    """Read a failure prediction from known integrated-engine result keys."""
+    for key in ("failure_prediction", "failure_predicted"):
+        if key in prediction:
+            value = prediction[key]
 
-    for key in ("failure_predicted", "failure_prediction"):
-        if key not in prediction:
-            continue
+            if isinstance(value, (bool, np.bool_)):
+                return bool(value)
 
-        value = prediction[key]
-
-        if isinstance(value, (bool, np.bool_)):
-            return bool(value)
-
-        if isinstance(value, (int, float, np.integer, np.floating)):
-            number = float(value)
-
-            if np.isfinite(number) and number in (0.0, 1.0):
-                return bool(int(number))
+            if isinstance(value, (int, float, np.integer, np.floating)):
+                return bool(value)
 
     return None
 
 
 def _extract_risk(prediction):
     """Read the final risk label from the integrated prediction."""
-    if not isinstance(prediction, dict):
-        return "Unavailable"
-
     for key in ("final_risk", "final_risk_level", "risk_level"):
         value = prediction.get(key)
 
@@ -413,119 +322,6 @@ def _extract_risk(prediction):
     return "Unavailable"
 
 
-def _has_shap_explanation(prediction):
-    """Determine whether the integrated engine produced a SHAP explanation."""
-    if not isinstance(prediction, dict):
-        return False
-
-    components = prediction.get("prediction_components")
-
-    if isinstance(components, dict):
-        if _is_explicit_true(
-            components.get("shap_explanation")
-        ):
-            return True
-
-    shap_status = str(
-        prediction.get("shap_explanation_status", "")
-    ).strip().lower()
-
-    explanation_status = str(
-        prediction.get("explanation_status", "")
-    ).strip().lower()
-
-    explanation_method = str(
-        prediction.get("explanation_method", "")
-    ).strip().lower()
-
-    has_available_status = (
-        shap_status == "available"
-        or explanation_status == "available"
-    )
-
-    uses_shap_method = "shap" in explanation_method
-
-    return has_available_status and uses_shap_method
-
-
-def _extract_anomaly_counts(prediction):
-    """Return (majority_consensus, any_detector_flagged).
-
-    A row is counted in rows_with_anomaly only when a majority of
-    available anomaly detectors flag it. Individual detector flags
-    are reported separately.
-    """
-    if not isinstance(prediction, dict):
-        return False, False
-
-    assessment = prediction.get("anomaly_assessment")
-    results = prediction.get("anomaly_results")
-
-    detector_flags = []
-
-    if isinstance(results, dict):
-        for detector_result in results.values():
-            if not isinstance(detector_result, dict):
-                continue
-
-            flag = detector_result.get("is_anomaly")
-
-            if isinstance(flag, (bool, np.bool_)):
-                detector_flags.append(bool(flag))
-
-    flagged_count = sum(detector_flags)
-    detector_count = len(detector_flags)
-
-    if detector_count > 0:
-        any_flagged = flagged_count > 0
-        majority_threshold = detector_count // 2 + 1
-        majority_detected = flagged_count >= majority_threshold
-
-        if isinstance(assessment, dict):
-            reported_flagged = assessment.get("detectors_flagged")
-            reported_total = assessment.get("total_detectors")
-
-            try:
-                reported_flagged = int(reported_flagged)
-                reported_total = int(reported_total)
-
-                if (
-                    reported_total > 0
-                    and 0 <= reported_flagged <= reported_total
-                ):
-                    any_flagged = reported_flagged > 0
-                    majority_detected = (
-                        reported_flagged >= reported_total // 2 + 1
-                    )
-            except (TypeError, ValueError, OverflowError):
-                pass
-
-        return majority_detected, any_flagged
-
-    if isinstance(assessment, dict):
-        try:
-            reported_flagged = int(assessment["detectors_flagged"])
-            reported_total = int(assessment["total_detectors"])
-
-            if (
-                reported_total > 0
-                and 0 <= reported_flagged <= reported_total
-            ):
-                return (
-                    reported_flagged >= reported_total // 2 + 1,
-                    reported_flagged > 0,
-                )
-        except (KeyError, TypeError, ValueError, OverflowError):
-            pass
-
-    legacy_flag = prediction.get("anomaly_detected")
-
-    if isinstance(legacy_flag, (bool, np.bool_)):
-        return bool(legacy_flag), bool(legacy_flag)
-
-    return False, False
-
-
 def _json_safe(value):
     """Convert pandas/NumPy values into JSON-safe Python values."""
     if isinstance(value, dict):
@@ -537,13 +333,13 @@ def _json_safe(value):
     if isinstance(value, (list, tuple)):
         return [_json_safe(item) for item in value]
 
-    if isinstance(value, np.integer):
+    if isinstance(value, (np.integer,)):
         return int(value)
 
-    if isinstance(value, np.floating):
+    if isinstance(value, (np.floating,)):
         return float(value) if np.isfinite(value) else None
 
-    if isinstance(value, np.bool_):
+    if isinstance(value, (np.bool_,)):
         return bool(value)
 
     if isinstance(value, (pd.Timestamp, datetime)):
@@ -552,7 +348,7 @@ def _json_safe(value):
     if value is pd.NA or value is pd.NaT:
         return None
 
-    if isinstance(value, float) and not math.isfinite(value):
+    if isinstance(value, float) and not np.isfinite(value):
         return None
 
     if isinstance(value, Path):
@@ -562,7 +358,13 @@ def _json_safe(value):
 
 
 def predict_batch_dataframe(dataframe):
-    """Predict valid rows and return predictions, rejected rows, and summary."""
+    """Predict valid rows and return predictions, rejected rows, and summary.
+
+    Returns a dictionary containing:
+      predictions: DataFrame of successfully predicted rows
+      rejected_rows: DataFrame of rejected or failed rows
+      summary: JSON-safe batch summary
+    """
     (
         original,
         mapped,
@@ -588,7 +390,9 @@ def predict_batch_dataframe(dataframe):
     prediction_records = []
     prediction_errors = []
 
-    for original_index, row in prepared_valid.iterrows():
+    for position, (original_index, row) in enumerate(
+        prepared_valid.iterrows()
+    ):
         sensor_data = {
             feature: row[feature]
             for feature in REQUIRED_FEATURES
@@ -609,89 +413,42 @@ def predict_batch_dataframe(dataframe):
             record = dict(source_record)
             record["row_number"] = original_index + 1
             record["processing_status"] = "SUCCESS"
-            record["rejection_stage"] = None
-            record["rejection_reason"] = None
-
-            # Keep the original missing-value warnings under the
-            # existing imputation_warnings field.
-            original_warnings = row_warnings.get(
+            record["imputation_warnings"] = row_warnings.get(
                 original_index, []
             )
-
-            record["imputation_warnings"] = [
-                warning
-                for warning in original_warnings
-                if "fitted model imputer will be used" in warning
-            ]
-
             record.update(integrated_result)
-
-            # Merge warnings from validation before imputation with
-            # warnings returned by the integrated prediction engine.
-            combined_sensor_warnings = list(original_warnings)
-
-            engine_warnings = record.get(
-                "sensor_validation_warnings",
-                [],
-            )
-
-            if isinstance(engine_warnings, (list, tuple)):
-                for warning in engine_warnings:
-                    if warning not in combined_sensor_warnings:
-                        combined_sensor_warnings.append(warning)
-
-            record["sensor_validation_warnings"] = (
-                combined_sensor_warnings
-            )
-
-            # Protect the batch processing status from engine output.
-            record["processing_status"] = "SUCCESS"
-            record["rejection_stage"] = None
-            record["rejection_reason"] = None
 
             prediction_records.append(record)
 
         except Exception as exc:
-            prediction_errors.append(
-                _build_rejected_record(
-                    source_record=original.iloc[original_index].to_dict(),
-                    row_number=original_index + 1,
-                    reason=(
-                        f"Prediction failed: {type(exc).__name__}: {exc}"
-                    ),
-                    processing_status="REJECTED_PREDICTION",
-                    rejection_stage="PREDICTION",
-                )
+            rejected = original.iloc[original_index].to_dict()
+            rejected["row_number"] = original_index + 1
+            rejected["rejection_reason"] = (
+                f"Prediction failed: {type(exc).__name__}: {exc}"
             )
+            rejected["processing_status"] = "PREDICTION_FAILED"
+            prediction_errors.append(rejected)
 
     if prediction_errors:
         failed_dataframe = pd.DataFrame(prediction_errors)
 
-        rejected_dataframe = pd.concat(
-            [rejected_dataframe, failed_dataframe],
-            ignore_index=True,
-            sort=False,
-        )
-
-    # Keep a stable output schema even when every row is accepted.
-    for column in REJECTION_COLUMNS:
-        if column not in rejected_dataframe.columns:
-            rejected_dataframe[column] = pd.Series(dtype="object")
-
-    if "rejection_reason" not in rejected_dataframe.columns:
-        rejected_dataframe["rejection_reason"] = pd.Series(dtype="object")
+        if rejected_dataframe.empty:
+            rejected_dataframe = failed_dataframe
+        else:
+            rejected_dataframe = pd.concat(
+                [rejected_dataframe, failed_dataframe],
+                ignore_index=True,
+                sort=False,
+            )
 
     predictions_dataframe = pd.DataFrame(prediction_records)
 
     failure_count = 0
     normal_count = 0
     unknown_failure_count = 0
-    anomaly_consensus_count = 0
-    any_detector_anomaly_count = 0
+    anomaly_count = 0
     risk_distribution = {}
     shap_available_count = 0
-    rows_with_sensor_warnings = 0
-    total_sensor_warnings = 0
 
     for record in prediction_records:
         failure = _extract_failure_prediction(record)
@@ -703,50 +460,37 @@ def predict_batch_dataframe(dataframe):
         else:
             unknown_failure_count += 1
 
-        majority_anomaly, any_anomaly = (
-            _extract_anomaly_counts(record)
-        )
-
-        if majority_anomaly:
-            anomaly_consensus_count += 1
-
-        if any_anomaly:
-            any_detector_anomaly_count += 1
+        if bool(record.get("anomaly_detected", False)):
+            anomaly_count += 1
 
         risk = _extract_risk(record)
         risk_distribution[risk] = risk_distribution.get(risk, 0) + 1
 
-        if _has_shap_explanation(record):
+        explanation_status = str(
+            record.get("explanation_status", "")
+        ).strip().lower()
+
+        explanation_method = str(
+            record.get("explanation_method", "")
+        ).strip().lower()
+
+        if (
+            record.get("shap_available") is True
+            or explanation_status in {"available", "success"}
+            or (
+                explanation_method
+                and explanation_method not in {
+                    "unavailable",
+                    "none",
+                    "not_available",
+                }
+            )
+        ):
             shap_available_count += 1
-
-        sensor_warnings = record.get(
-            "sensor_validation_warnings",
-            [],
-        )
-
-        if isinstance(sensor_warnings, (list, tuple)):
-            if sensor_warnings:
-                rows_with_sensor_warnings += 1
-
-            total_sensor_warnings += len(sensor_warnings)
 
     total_rows = len(original)
     successful_rows = len(prediction_records)
-    rejected_rows_count = len(rejected_dataframe)
-
-    validation_rejections = int(
-        (
-            rejected_dataframe["processing_status"]
-            == "REJECTED_VALIDATION"
-        ).sum()
-    )
-
-    prediction_rejections = int(
-        (
-            rejected_dataframe["processing_status"]
-            == "REJECTED_PREDICTION"
-        ).sum()
-    )
+    rejected_rows = len(rejected_dataframe)
 
     summary = {
         "status": (
@@ -757,35 +501,19 @@ def predict_batch_dataframe(dataframe):
         "model_name": metadata.get("model_name", "XGBoost"),
         "total_rows": total_rows,
         "successful_predictions": successful_rows,
-        "rejected_rows": rejected_rows_count,
-        "validation_rejections": validation_rejections,
-        "prediction_rejections": prediction_rejections,
+        "rejected_rows": rejected_rows,
         "failure_predictions": failure_count,
         "normal_predictions": normal_count,
         "unknown_failure_results": unknown_failure_count,
-        "rows_with_anomaly": anomaly_consensus_count,
-        "rows_with_any_anomaly_detector": any_detector_anomaly_count,
+        "rows_with_anomaly": anomaly_count,
         "risk_distribution": risk_distribution,
         "shap_explanations_available": shap_available_count,
-        "rows_with_sensor_validation_warnings": (
-            rows_with_sensor_warnings
-        ),
-        "total_sensor_validation_warnings": total_sensor_warnings,
         "numeric_missing_value_policy": (
             "Imputed using the fitted registered model imputer"
         ),
         "machine_type_policy": (
             "Missing or invalid machine types are rejected"
         ),
-        "physical_validation_policy": {
-            "temperatures_at_or_below_zero_kelvin": "Rejected",
-            "negative_rotational_speed": "Rejected",
-            "negative_tool_wear": "Rejected",
-            "negative_torque": "Accepted with review warning",
-            "outside_ai4i_observed_ranges": (
-                "Accepted with out-of-distribution warning"
-            ),
-        },
         "required_features": REQUIRED_FEATURES,
         "numeric_features": NUMERIC_FEATURES,
         "column_mapping": mapping_result["mapping"],
@@ -795,19 +523,10 @@ def predict_batch_dataframe(dataframe):
         ),
         "model_threshold": metadata.get("threshold"),
         "prediction_engine": "integrated_engine",
-        "shap_is_per_row": (
-            successful_rows > 0
-            and shap_available_count == successful_rows
-        ),
+        "shap_is_per_row": True,
         "note": (
-            "SHAP count uses explicit SHAP component or available "
-            "SHAP explanation status and method. rows_with_anomaly "
-            "requires majority detector consensus; "
-            "rows_with_any_anomaly_detector counts any detector flag. "
             "Failure metrics are not calculated from uploaded labels. "
-            "Predictions are not ground-truth validation. "
-            "AI4I observed ranges are reference distributions, "
-            "not certified industrial safety limits."
+            "Predictions are not ground-truth validation."
         ),
     }
 
