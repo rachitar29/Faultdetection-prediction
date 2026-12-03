@@ -32,12 +32,7 @@ def load_primary_model():
 
 
 def validate_sensor_data(sensor_data, return_warnings=False):
-    """
-    Validate one live sensor record.
-
-    The default return value remains a dictionary for compatibility.
-    Set return_warnings=True to receive (data, warnings).
-    """
+    """Validate one live sensor record."""
     validated, warnings = validate_sensor_record(
         sensor_data,
         allow_missing_numeric=False,
@@ -112,7 +107,7 @@ def generate_recommendation(risk_level, failure_predicted):
 
 
 def generate_safe_explanation(sensor_data):
-    """Generate a SHAP explanation without failing the prediction."""
+    """Generate SHAP explanation without failing the prediction."""
     try:
         explanation = explain_machine_prediction(
             sensor_data=sensor_data,
@@ -147,18 +142,13 @@ def predict_equipment_health(
     include_explanation=True,
 ):
     """
-    Generate supervised equipment failure prediction.
+    Generate supervised failure prediction.
 
-    include_explanation:
-        True  - attempt SHAP explanation.
-        False - skip SHAP completely.
-
-    Failure classification runs in both modes.
+    include_explanation=False skips SHAP entirely.
     """
+
     if not isinstance(include_explanation, bool):
-        raise TypeError(
-            "include_explanation must be a boolean."
-        )
+        raise TypeError("include_explanation must be a boolean.")
 
     validated_data, validation_warnings = validate_sensor_data(
         sensor_data,
@@ -213,7 +203,7 @@ def predict_equipment_health(
     else:
         explanation = {
             "top_factors": [],
-            "explanation_method": "Disabled",
+            "explanation_method": "Not requested",
             "explained_class": "Machine failure",
             "explanation_status": "disabled",
         }
