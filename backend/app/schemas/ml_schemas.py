@@ -1,3 +1,4 @@
+
 """
 Pydantic schemas for the predictive maintenance API.
 
@@ -24,6 +25,23 @@ class EquipmentPredictionRequest(BaseModel):
     equipment_id: Optional[str] = Field(
         default=None,
         description="Optional equipment identifier.",
+    )
+
+    include_anomaly: bool = Field(
+        default=True,
+        strict=True,
+        description=(
+            "Whether to run Isolation Forest, Local Outlier Factor, "
+            "and One-Class SVM anomaly detection."
+        ),
+    )
+
+    include_explanation: bool = Field(
+        default=True,
+        strict=True,
+        description=(
+            "Whether to generate SHAP feature explanations."
+        ),
     )
 
     rul_sensor_data: Optional[dict[str, float]] = Field(
