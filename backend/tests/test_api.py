@@ -49,6 +49,18 @@ def sample_batch_result():
     }
 
 
+@pytest.fixture
+def sample_sensor_data():
+    return {
+        "Air temperature [K]": 300.0,
+        "Process temperature [K]": 310.0,
+        "Rotational speed [rpm]": 1500.0,
+        "Torque [Nm]": 40.0,
+        "Tool wear [min]": 100.0,
+        "Type": "L",
+    }
+
+
 def test_health_endpoint(client):
     response = client.get("/api/v1/ml/health")
 
@@ -106,6 +118,80 @@ def test_single_prediction_success(client, monkeypatch):
     assert received_payload["equipment_id"] == "TEST-MACHINE-001"
     assert received_payload["sensor_data"]["Type"] == "L"
     assert received_payload["rul_sensor_data"] is None
+    assert received_payload["include_anomaly"] is True
+    assert received_payload["include_explanation"] is True
+
+
+def test_single_prediction_forwards_disabled_optional_components(
+    client,
+    monkeypatch,
+    sample_sensor_data,
+):
+    received_payload = {}
+
+    def fake_predict(payload):
+        received_payload.update(payload)
+        return {
+            "success": True,
+            "anomaly_detected": None,
+            "anomaly_details": {},
+            "explanations": {
+                "explanation_status": "disabled",
+            },
+        }
+
+    monkeypatch.setattr(
+        ml_routes.ml_service,
+        "predict",
+        fake_predict,
+    )
+
+    response = client.post(
+        "/api/v1/ml/predict",
+        json={
+            "sensor_data": sample_sensor_data,
+            "include_anomaly": False,
+            "include_explanation": False,
+        },
+    )
+
+    assert response.status_code == 200
+
+    assert received_payload["include_anomaly"] is False
+    assert received_payload["include_explanation"] is False
+
+    assert response.json()["anomaly_detected"] is None
+    assert response.json()["anomaly_details"] == {}
+    assert response.json()["explanations"]["explanation_status"] == "disabled"
+
+
+def test_single_prediction_rejects_invalid_optional_component_flags(
+    client,
+    monkeypatch,
+    sample_sensor_data,
+):
+    service_called = {"value": False}
+
+    def fake_predict(payload):
+        service_called["value"] = True
+        return {"success": True}
+
+    monkeypatch.setattr(
+        ml_routes.ml_service,
+        "predict",
+        fake_predict,
+    )
+
+    response = client.post(
+        "/api/v1/ml/predict",
+        json={
+            "sensor_data": sample_sensor_data,
+            "include_anomaly": "false",
+        },
+    )
+
+    assert response.status_code == 422
+    assert service_called["value"] is False
 
 
 def test_single_prediction_rejects_missing_sensor_data(client):
