@@ -152,20 +152,23 @@ def format_prediction_response(
     if not isinstance(components, dict):
         components = {}
 
+    # If the component metadata explicitly says anomaly detection
+    # was disabled, do not report False (which would imply it ran).
     anomaly_enabled = components.get(
         "anomaly_detection",
         bool(anomaly_results),
     )
 
-    anomaly_detected = (
-        any(
+    if anomaly_enabled:
+        anomaly_detected = any(
             result.get("is_anomaly", False)
             for result in anomaly_results.values()
             if isinstance(result, dict)
         )
-        if anomaly_enabled
-        else False
-    )
+        anomaly_details = anomaly_results
+    else:
+        anomaly_detected = None
+        anomaly_details = {}
 
     recommendations = []
     recommendation = prediction.get("maintenance_recommendation")
@@ -199,7 +202,7 @@ def format_prediction_response(
         "risk_assessment_method": prediction.get(
             "risk_assessment_method"
         ),
-        "anomaly_results": anomaly_results,
+        "anomaly_results": anomaly_details,
         "health_score": prediction.get("health_score"),
         "health_score_note": prediction.get("health_score_note"),
         "sensor_readings": prediction.get("sensor_readings", {}),
@@ -225,7 +228,7 @@ def format_prediction_response(
         failure_probability=float(prediction["failure_probability"]),
         risk_level=risk_level,
         anomaly_detected=anomaly_detected,
-        anomaly_details=anomaly_results,
+        anomaly_details=anomaly_details,
         rul_prediction=prediction.get("rul_prediction"),
         rul_available=prediction.get("rul_available", False),
         risk_level_before_rul=prediction.get(
