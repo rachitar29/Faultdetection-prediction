@@ -1,0 +1,56 @@
+﻿{
+    "experiment":  "AI4I Random Forest vs XGBoost paired bootstrap recall comparison",
+    "dataset_path":  "backend/ml_data/raw/ai4i2020.csv",
+    "original_config_path":  "backend/app/ml/configurations/dataset_configs/ai4i_config.json",
+    "dataset_sha256":  "dc6630cd9b1f0f853922fad78a1b6436570d3f1ec863f1dd5c4340ac56bc8a8e",
+    "original_config_sha256":  "3ce73c2a259d340cb0a33d24c3c96b498ac6c0c32403bc70e8f436300e1f7fa6",
+    "temporary_compatible_config_sha256":  "8fd3d45d39a725b8249f2c5715963f1e73b23c0d56f73f67c135ce2f7725ec84",
+    "target_column":  "Machine failure",
+    "positive_class":  1,
+    "negative_class":  0,
+    "split":  {
+                  "training_fraction":  0.6,
+                  "validation_fraction":  0.2,
+                  "testing_fraction":  0.2,
+                  "random_state":  42,
+                  "training_rows":  6000,
+                  "validation_rows":  2000,
+                  "testing_rows":  2000,
+                  "test_failures":  68
+              },
+    "threshold_selection":  "F1-optimal threshold selected using validation data only",
+    "models":  {
+                   "Random Forest":  {
+                                         "threshold":  0.6147834943251582,
+                                         "recall":  0.6176470588235294,
+                                         "actual_failures":  68,
+                                         "detected_failures":  42,
+                                         "missed_failures":  26
+                                     },
+                   "XGBoost":  {
+                                   "threshold":  0.7797608971595764,
+                                   "recall":  0.7205882352941176,
+                                   "actual_failures":  68,
+                                   "detected_failures":  49,
+                                   "missed_failures":  19
+                               }
+               },
+    "bootstrap":  {
+                      "method":  "paired row-level percentile bootstrap",
+                      "resamples_requested":  2000,
+                      "seed":  42,
+                      "confidence_level":  0.95,
+                      "difference_definition":  "Random Forest recall minus XGBoost recall",
+                      "observed_rf_recall":  0.6176470588235294,
+                      "observed_xgb_recall":  0.7205882352941176,
+                      "observed_difference":  -0.1029411764705882,
+                      "mean_bootstrap_difference":  -0.10382206609255085,
+                      "ci_lower":  -0.18840579710144922,
+                      "ci_upper":  -0.02466931216931229,
+                      "valid_bootstrap_samples":  2000,
+                      "bootstrap_attempts":  2000,
+                      "interpretation":  "The interval excludes zero."
+                  },
+    "prediction_file":  "backend/ml_artifacts/reports/ai4i_rf_xgb_test_predictions_20261209_100621.csv",
+    "production_registry_modified":  false
+}
